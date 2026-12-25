@@ -20,7 +20,7 @@ jobs:
         run: swift --version
 
       - name: Build
-        run: ./build.sh
+        run: bash ./build.sh
 
       - name: Self-test
         run: ./RouxKit.app/Contents/MacOS/RouxKit --self-test
