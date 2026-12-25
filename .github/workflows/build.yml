@@ -30,8 +30,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: RouxKit
-          path: RouxKit.zip
+          name: RouxKit-macOS-universal
+          path: RouxKit.app
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
