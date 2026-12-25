@@ -4,6 +4,7 @@
 
 import AppKit
 import ApplicationServices
+import Carbon
 import Combine
 import QuartzCore
 import SwiftUI
@@ -36,6 +37,11 @@ struct Card<Content: View>: View {
 
 struct SectionLabel: View {
     let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
     var body: some View {
         Text(text.uppercased())
             .font(.system(size: 10, weight: .semibold))
@@ -439,7 +445,7 @@ final class MacroEngine: ObservableObject {
 
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue) |
-            (1 << CGEventType.mouseDown.rawValue) | (1 << CGEventType.mouseUp.rawValue)
+            (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.leftMouseUp.rawValue)
 
         guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
                                            options: .listenOnly, eventsOfInterest: mask,
@@ -481,12 +487,12 @@ final class MacroEngine: ObservableObject {
             lastStamp = now
             buffer.append(MacroEvent(kind: type == .keyDown ? .keyDown : .keyUp,
                                      keyCode: code, flags: event.flags.rawValue, delay: delay))
-        case .mouseDown, .mouseUp:
+        case .leftMouseDown, .leftMouseUp:
             let now = Date()
             let delay = min(now.timeIntervalSince(lastStamp), 5)
             lastStamp = now
             let p = event.location
-            buffer.append(MacroEvent(kind: type == .mouseDown ? .mouseDown : .mouseUp,
+            buffer.append(MacroEvent(kind: type == .leftMouseDown ? .mouseDown : .mouseUp,
                                      button: Int(event.getIntegerValueField(.mouseEventButtonNumber)),
                                      x: p.x, y: p.y, delay: delay))
         default:
@@ -1257,10 +1263,17 @@ struct MacroPane: View {
             HStack {
                 Text("Repeat").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(T.text)
                 Spacer()
-                Button(macros.repeatEnabled ? "On" : "Off") {
-                    macros.repeatEnabled.toggle()
+                if macros.repeatEnabled {
+                    Button("On") {
+                        macros.repeatEnabled.toggle()
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                } else {
+                    Button("Off") {
+                        macros.repeatEnabled.toggle()
+                    }
+                    .buttonStyle(GhostButtonStyle())
                 }
-                .buttonStyle(macros.repeatEnabled ? PrimaryButtonStyle() : GhostButtonStyle())
             }
             HStack(spacing: 8) {
                 TextField("", value: $macros.repeatSpec.amount, format: .number)
