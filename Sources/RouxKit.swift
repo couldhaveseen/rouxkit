@@ -1,8 +1,9 @@
 --[[
-	Roux Kit  v1.1  (single file, permission-safe)
+	Roux Kit  v1.2  (single file, permission-safe)
 	Layout modelled on Opiumware Silicon: Editor / Hub / Tools / Settings.
 	Portrait = real official White House photograph of Barack Obama, 44th President.
 
+	EXECUTOR TAB: sandboxed run env, live console, api check, resize grip.
 	ASSET RESOLUTION ORDER (first hit wins):
 	  1. local file  RouxKit/obama.png
 	  2. repo raw    CFG.RepoAsset
@@ -14,12 +15,11 @@
 
 local CFG = {
 	Title   = "Roux Kit",
-	Version = "v1.1",
+	Version = "v1.2",
 	Keybind = Enum.KeyCode.RightShift,
 	Accent  = Color3.fromRGB(152, 112, 255),
 	Root    = "RouxKit",
 	LocalAsset = "RouxKit/obama.png",
-	-- commit the photo to assets/obama.png in the repo and put the raw url here
 	RepoAsset = "https://raw.githubusercontent.com/USER/REPO/main/assets/obama.png",
 	ObamaURLs = {
 		"https://upload.wikimedia.org/wikipedia/commons/thumb/8/8d/President_Barack_Obama.jpg/256px-President_Barack_Obama.jpg",
@@ -83,7 +83,6 @@ local function httpGet(url)
 	return nil
 end
 
--- parent resolution: gethui -> CoreGui -> PlayerGui, every step guarded
 local function resolveParent()
 	local gethui = global("gethui")
 	if gethui then
@@ -144,10 +143,11 @@ local C = {
 	accent = CFG.Accent,
 	good   = Color3.fromRGB(112, 214, 148),
 	bad    = Color3.fromRGB(238, 108, 116),
+	warn   = Color3.fromRGB(226, 190, 112),
 }
 
 --=========================================================
---  PORTRAIT LOADER (shared, cached)
+--  PORTRAIT LOADER
 --=========================================================
 local resolvedAsset
 local portraitFrames = {}
@@ -155,7 +155,6 @@ local portraitFrames = {}
 local function loadPortrait()
 	if resolvedAsset then return resolvedAsset end
 
-	-- 1. local override
 	if FS.ok and FS.isfile and FS.getcustomasset then
 		local exists = fsCall(FS.isfile, CFG.LocalAsset)
 		if exists then
@@ -167,7 +166,6 @@ local function loadPortrait()
 		end
 	end
 
-	-- 2. repo asset
 	if CFG.RepoAsset and CFG.RepoAsset ~= "" and FS.writefile and FS.getcustomasset then
 		local body = httpGet(CFG.RepoAsset)
 		if body then
@@ -183,7 +181,6 @@ local function loadPortrait()
 		end
 	end
 
-	-- 3. wikimedia photographs, cached for next launch
 	if FS.writefile and FS.getcustomasset then
 		for _, url in ipairs(CFG.ObamaURLs) do
 			local body = httpGet(url)
@@ -201,7 +198,6 @@ local function loadPortrait()
 		end
 	end
 
-	-- 4. remote decal ids
 	resolvedAsset = CFG.ObamaAssets[1]
 	return resolvedAsset
 end
@@ -214,7 +210,6 @@ local function applyPortrait()
 	end
 end
 
--- builds a rounded photo slot with a "44" backing and returns the ImageLabel
 local function buildPortrait(holder, size, position, parentFrame)
 	local frame = make("Frame", {
 		Size = UDim2.fromOffset(size, size),
@@ -255,8 +250,8 @@ end
 --=========================================================
 local win = make("Frame", {
 	Name = "Window",
-	Size = UDim2.fromOffset(660, 430),
-	Position = UDim2.new(0.5, -330, 0.5, -215),
+	Size = UDim2.fromOffset(660, 480),
+	Position = UDim2.new(0.5, -330, 0.5, -240),
 	BackgroundColor3 = C.bg,
 	BorderSizePixel = 0,
 	ClipsDescendants = true,
@@ -285,8 +280,7 @@ make("Frame", {
 }, bar)
 
 local strokes = {}
-local titlePortrait = buildPortrait(strokes, 34, UDim2.fromOffset(10, 7), bar)
-local photoStroke = titlePortrait.Parent:FindFirstChildOfClass("UIStroke")
+buildPortrait(strokes, 34, UDim2.fromOffset(10, 7), bar)
 
 make("TextLabel", {
 	Position = UDim2.fromOffset(52, 8),
@@ -302,7 +296,7 @@ make("TextLabel", {
 
 local tag = make("TextLabel", {
 	Position = UDim2.fromOffset(52, 26),
-	Size = UDim2.new(0, 280, 0, 13),
+	Size = UDim2.new(0, 300, 0, 13),
 	BackgroundTransparency = 1,
 	Text = CFG.Version .. "  ·  detecting executor…",
 	Font = Enum.Font.Code,
@@ -465,36 +459,7 @@ local function smallButton(parentFrame, x, label, color, w)
 end
 
 --=========================================================
---  EXECUTOR
---=========================================================
-local function execute(code, quiet)
-	if not code or code:gsub("%s", "") == "" then
-		if not quiet then notify("Editor is empty", false) end
-		return false
-	end
-	local loader = loadstring or load
-	if not loader then
-		notify("No loadstring in this executor", false)
-		return false
-	end
-	local ok, chunk, err = pcall(loader, code)
-	if not ok or not chunk then
-		notify("Syntax error", false)
-		warn("[Roux Kit]", chunk or err)
-		return false
-	end
-	local ok2, err2 = pcall(chunk)
-	if not ok2 then
-		notify("Runtime error", false)
-		warn("[Roux Kit]", err2)
-		return false
-	end
-	if not quiet then notify("Executed", true) end
-	return true
-end
-
---=========================================================
---  PAGE: EDITOR  (with portrait header)
+--  PAGE: EDITOR
 --=========================================================
 local editorPage = addPage("Editor", "Editor", "›_")
 
@@ -538,7 +503,7 @@ local toolbar = make("Frame", {
 }, editorPage)
 
 local editorBox = make("ScrollingFrame", {
-	Size = UDim2.new(1, -20, 1, -142),
+	Size = UDim2.new(1, -20, 1, -272),
 	Position = UDim2.fromOffset(10, 98),
 	BackgroundColor3 = C.panel,
 	BorderSizePixel = 0,
@@ -591,9 +556,131 @@ track(editor:GetPropertyChangedSignal("Text"):Connect(refreshLines))
 track(editor:GetPropertyChangedSignal("TextBounds"):Connect(refreshLines))
 task.defer(refreshLines)
 
+--=========================================================
+--  CONSOLE
+--=========================================================
+local consoleBox = make("ScrollingFrame", {
+	Size = UDim2.new(1, -20, 1, -300),
+	Position = UDim2.fromOffset(10, 264),
+	BackgroundColor3 = C.bg,
+	BorderSizePixel = 0,
+	CanvasSize = UDim2.new(0, 0, 0, 0),
+	ScrollBarThickness = 4,
+	ScrollBarImageColor3 = C.line,
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	Visible = false,
+}, editorPage)
+corner(consoleBox, 6)
+stroke(consoleBox, C.line)
+
+local consoleInner = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 0),
+	BackgroundTransparency = 1,
+	AutomaticSize = Enum.AutomaticSize.Y,
+}, consoleBox)
+
+local logCount = 0
+
+local function log(level, ...)
+	local parts = {}
+	for i = 1, select("#", ...) do
+		parts[i] = tostring((select(i, ...)))
+	end
+	local message = table.concat(parts, " "):gsub("\n", " ")
+
+	local colors = { print = C.text, warn = C.warn, error = C.bad, info = C.accent }
+	local row = make("TextLabel", {
+		Size = UDim2.new(1, -8, 0, 0),
+		Position = UDim2.fromOffset(6, 0),
+		BackgroundTransparency = 1,
+		Text = string.format("[%s] %s", os.date("%H:%M:%S"), message),
+		Font = Enum.Font.Code,
+		TextSize = 11,
+		TextColor3 = colors[level] or C.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		TextWrapped = true,
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, consoleInner)
+
+	logCount = logCount + 1
+	if logCount > 200 then
+		local first = consoleInner:GetChildren()[1]
+		if first then first:Destroy() end
+		logCount = logCount - 1
+	end
+
+	task.defer(function()
+		consoleBox.CanvasPosition = Vector2.new(0, math.max(0, consoleInner.AbsoluteSize.Y - consoleBox.AbsoluteSize.Y))
+	end)
+end
+
+--=========================================================
+--  EXECUTOR
+--=========================================================
+local function buildEnv()
+	local base = getfenv(1)
+	local env = setmetatable({}, { __index = base })
+
+	env.print = function(...)
+		log("print", ...)
+		pcall(base.print, ...)
+	end
+	env.warn = function(...)
+		log("warn", ...)
+		pcall(base.warn, ...)
+	end
+	env.error = function(...)
+		local parts = {}
+		for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+		log("error", table.concat(parts, " "))
+		error(...)
+	end
+	return env
+end
+
+local function execute(code, quiet)
+	if not code or code:gsub("%s", "") == "" then
+		if not quiet then notify("Editor is empty", false) end
+		return false
+	end
+	local loader = loadstring or load
+	if not loader then
+		log("error", "no loadstring in this executor")
+		notify("No loadstring", false)
+		return false
+	end
+
+	local ok, chunk, err = pcall(loader, code)
+	if not ok or not chunk then
+		log("error", "syntax: " .. tostring(chunk or err))
+		if not quiet then notify("Syntax error", false) end
+		return false
+	end
+
+	if setfenv then
+		pcall(setfenv, chunk, buildEnv())
+	end
+
+	local ok2, err2 = pcall(chunk)
+	if not ok2 then
+		log("error", tostring(err2))
+		if not quiet then notify("Runtime error", false) end
+		return false
+	end
+
+	if not quiet then
+		log("info", "executed")
+		notify("Executed", true)
+	end
+	return true
+end
+
 local runBtn = smallButton(toolbar, 0, "Execute", C.accent, 82)
 local clearBtn = smallButton(toolbar, 88, "Clear")
 local saveBtn = smallButton(toolbar, 166, "Save")
+local consoleBtn = smallButton(toolbar, 244, "Console")
+local apiBtn = smallButton(toolbar, 324, "API Check")
 
 runBtn.MouseButton1Click:Connect(function() execute(editor.Text) end)
 clearBtn.MouseButton1Click:Connect(function() editor.Text = "" end)
@@ -603,6 +690,46 @@ saveBtn.MouseButton1Click:Connect(function()
 	local name = "script_" .. os.date("%H%M%S") .. ".lua"
 	local ok = fsCall(FS.writefile, FS.root .. "/scripts/" .. name, editor.Text)
 	notify(ok and ("Saved " .. name) or "Save failed", ok)
+end)
+
+local consoleOpen = false
+local function setConsole(open)
+	consoleOpen = open
+	consoleBox.Visible = open
+	editorBox.Size = open and UDim2.new(1, -20, 1, -272) or UDim2.new(1, -20, 1, -142)
+	consoleBtn.BackgroundColor3 = open and C.accent or C.raised
+end
+consoleBtn.MouseButton1Click:Connect(function() setConsole(not consoleOpen) end)
+
+apiBtn.MouseButton1Click:Connect(function()
+	local probes = {
+		"writefile", "readfile", "isfile", "isfolder", "listfiles", "delfile",
+		"makefolder", "getcustomasset", "setclipboard", "getclipboard", "gethui",
+		"identifyexecutor", "getgenv", "getgc", "getreg", "getupvalue", "setupvalue",
+		"getrawmetatable", "hookfunction", "hookmetamethod", "getconnections",
+		"firesignal", "fireclickdetector", "firetouchinterest", "getinstances",
+		"getnilinstances", "getloadedmodules", "getscriptbytecode", "decompile",
+		"checkcaller", "islclosure", "newcclosure", "cloneref", "compareinstances",
+		"getnamecallmethod", "setreadonly", "makereadonly", "mousemoverel",
+		"mouse1click", "keypress", "keyrelease", "http_request", "request",
+		"getsenv", "getcallingscript", "loadstring", "setfenv", "getfenv",
+	}
+
+	local have, missing = 0, {}
+	for _, name in ipairs(probes) do
+		if global(name) then
+			have = have + 1
+		else
+			table.insert(missing, name)
+		end
+	end
+
+	setConsole(true)
+	log("info", string.format("api check: %d/%d present", have, #probes))
+	if #missing > 0 then
+		log("warn", "missing: " .. table.concat(missing, ", "))
+	end
+	notify(string.format("%d/%d functions", have, #probes), have == #probes)
 end)
 
 local status = make("TextLabel", {
@@ -995,17 +1122,47 @@ track(UIS.InputEnded:Connect(function(i)
 	if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
 end))
 
+-- resize grip
+local grip = make("Frame", {
+	Size = UDim2.fromOffset(14, 14),
+	Position = UDim2.new(1, -14, 1, -14),
+	BackgroundColor3 = C.line,
+	BorderSizePixel = 0,
+	ZIndex = 10,
+}, win)
+corner(grip, 3)
+
+local resizing, resizeStart, sizeStart
+track(grip.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 then
+		resizing, resizeStart, sizeStart = true, i.Position, win.AbsoluteSize
+	end
+end))
+track(UIS.InputChanged:Connect(function(i)
+	if resizing and i.UserInputType == Enum.UserInputType.MouseMovement then
+		local d = i.Position - resizeStart
+		win.Size = UDim2.fromOffset(
+			math.max(560, sizeStart.X + d.X),
+			math.max(380, sizeStart.Y + d.Y)
+		)
+	end
+end))
+track(UIS.InputEnded:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 then resizing = false end
+end))
+
 -- intro
-win.Size = UDim2.fromOffset(660, 380)
+win.Size = UDim2.fromOffset(660, 430)
 Tween:Create(win, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-	Size = UDim2.fromOffset(660, 430),
+	Size = UDim2.fromOffset(660, 480),
 }):Play()
 
 showPage("Editor")
 task.spawn(applyPortrait)
+log("info", "Roux Kit " .. CFG.Version .. " ready")
 notify("Roux Kit loaded", true)
 
-getgenv().RouxKit = { unload = unload, execute = execute }
+getgenv().RouxKit = { unload = unload, execute = execute, log = log }
 
 -- autoexec
 task.spawn(function()
