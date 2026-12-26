@@ -859,6 +859,11 @@ final class ClientStore: ObservableObject {
             diagnostics = runDiagnostics()
             return false
         }
+        return apply(to: target)
+    }
+
+    @discardableResult
+    func apply(to target: URL) -> Bool {
         let selectedFlags = flags.json()
         let result = performApply(selectedFlags, target: target)
         presentApplyResult(result)
@@ -1247,7 +1252,7 @@ enum SelfTest {
         let original = Data("{\"custom\":\"keep\"}".utf8)
         try? original.write(to: target)
         store.flags.fpsTarget = 120
-        store.apply()
+        store.apply(to: target)
         check("flag file created", fm.fileExists(atPath: target.path))
 
         let written = (try? Data(contentsOf: target)).flatMap {
@@ -1275,7 +1280,7 @@ enum SelfTest {
         let createdStore = ClientStore(startPolling: false, includesVersionTargets: false, persistsFlags: false)
         createdStore.installPath = createdRoot.path
         createdStore.flags = ClientFlags()
-        createdStore.apply()
+        createdStore.apply(to: createdTarget)
         check("created flag file has a cleanup marker",
               fm.fileExists(atPath: createdTarget.appendingPathExtension("bak").path))
         createdStore.revert()

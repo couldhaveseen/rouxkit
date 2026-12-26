@@ -6,6 +6,8 @@ RouxKit is a macOS 13+ SwiftUI app. Build the universal app with:
 bash ./build.sh
 ```
 
+The app icon and sidebar logo are generated from `Resources/RouxKitLogo.jpg`.
+
 Global macro shortcuts are **Control-Option-F6** to record/stop, **Control-Option-F7** to play the latest macro, and **Control-Option-F8** to toggle auto-clicking. These avoid conflicts with macOS function-key and media-key behavior. Registration errors appear in the Macros tab.
 
 The auto-clicker supports up to 1,000 clicks per second to avoid overloading macOS. Actual throughput depends on the system.
