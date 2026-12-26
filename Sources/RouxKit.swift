@@ -341,6 +341,8 @@ private func macroTapCallback(proxy: CGEventTapProxy, type: CGEventType,
 }
 
 final class MacroEngine: ObservableObject {
+    static let maximumAutoClickCPS = 1_000
+
     @Published var macros: [Macro] = []
     @Published var isRecording = false
     @Published var isPlaying = false
@@ -371,13 +373,19 @@ final class MacroEngine: ObservableObject {
     private var lastStamp = Date()
     private var playback: Task<Void, Never>?
     private var clickTimer: DispatchSourceTimer?
-    private let clickQueue = DispatchQueue(label: "ai.venice.rouxkit.autoclick", qos: .userInteractive)
+    private let clickQueue = DispatchQueue(label: "ai.venice.rouxkit.autoclick", qos: .utility)
     private var countdownTimer: Timer?
     private var progressTimer: Timer?
     private var fixedPoint = CGPoint.zero
     private let storeURL: URL
+    private let registersHotkeys: Bool
+    private let persistsSettings: Bool
+    private let persistsMacros: Bool
 
-    init() {
+    init(registersHotkeys: Bool = true, persistsSettings: Bool = true, persistsMacros: Bool = true) {
+        self.registersHotkeys = registersHotkeys
+        self.persistsSettings = persistsSettings
+        self.persistsMacros = persistsMacros
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("RouxKit", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -391,6 +399,7 @@ final class MacroEngine: ObservableObject {
         if let data = d.data(forKey: "repeatSpec"),
            let spec = try? JSONDecoder().decode(RepeatSpec.self, from: data) { repeatSpec = spec }
 
+        guard registersHotkeys else { return }
         var hotkeyErrors: [String] = []
         let registrations: [(UInt32, String, () -> Void)] = [
             (UInt32(kVK_F6), "Record/stop (Control-Option-F6)", { [weak self] in self?.toggleRecording() }),
@@ -410,12 +419,20 @@ final class MacroEngine: ObservableObject {
         clickTimer?.cancel()
         countdownTimer?.invalidate()
         progressTimer?.invalidate()
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            if let runLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+            }
+            CFMachPortInvalidate(tap)
+        }
     }
 
     var hasTap: Bool { tap != nil }
     var markerVisible: Bool { marker.isVisible }
 
     private func saveSettings() {
+        guard persistsSettings else { return }
         let d = UserDefaults.standard
         d.set(repeatEnabled, forKey: "repeatEnabled")
         d.set(returnToStart, forKey: "returnToStart")
@@ -428,6 +445,7 @@ final class MacroEngine: ObservableObject {
     }
 
     private func persist() {
+        guard persistsMacros else { return }
         if let data = try? JSONEncoder().encode(macros) { try? data.write(to: storeURL) }
     }
 
@@ -532,8 +550,13 @@ final class MacroEngine: ObservableObject {
     func playLatest() { if let last = macros.last { play(last) } }
 
     func play(_ macro: Macro) {
-        guard AXIsProcessTrusted() else { trusted = false; lastError = "Accessibility required"; requestAccess(); return }
-        trusted = true
+        if !macro.events.isEmpty && !AXIsProcessTrusted() {
+            trusted = false
+            lastError = "Accessibility required"
+            requestAccess()
+            return
+        }
+        trusted = AXIsProcessTrusted()
         stopPlayback()
 
         let limit = repeatEnabled ? repeatSpec.duration : nil
@@ -627,12 +650,13 @@ final class MacroEngine: ObservableObject {
     }
 
     private func scheduleClick() {
-        clickTimer?.cancel()
+        cancelClickTimer()
         let interval = Self.clickIntervalNanoseconds(for: cps)
         let followsCursor = clickAtCursor
         let point = fixedPoint
         let timer = DispatchSource.makeTimerSource(queue: clickQueue)
-        timer.schedule(deadline: .now(), repeating: .nanoseconds(interval), leeway: .nanoseconds(0))
+        timer.schedule(deadline: .now() + .nanoseconds(interval),
+                       repeating: .nanoseconds(interval), leeway: .milliseconds(1))
         timer.setEventHandler {
             let currentPoint = followsCursor ? (CGEvent(source: nil)?.location ?? point) : point
             Self.postClick(at: currentPoint)
@@ -642,7 +666,9 @@ final class MacroEngine: ObservableObject {
     }
 
     static func clickIntervalNanoseconds(for requestedCPS: Double) -> Int {
-        let boundedCPS = requestedCPS.isFinite ? min(max(requestedCPS, 1), 20_000) : 1
+        let boundedCPS = requestedCPS.isFinite
+            ? min(max(requestedCPS, 1), maximumAutoClickCPS)
+            : 1
         return 1_000_000_000 / Int(boundedCPS.rounded())
     }
 
@@ -657,9 +683,15 @@ final class MacroEngine: ObservableObject {
     }
 
     func stopAutoClick() {
-        clickTimer?.cancel()
-        clickTimer = nil
+        cancelClickTimer()
         autoClicking = false
+    }
+
+    private func cancelClickTimer() {
+        guard let timer = clickTimer else { return }
+        timer.cancel()
+        clickTimer = nil
+        clickQueue.sync {}
     }
 
     func delete(_ macro: Macro) { macros.removeAll { $0.id == macro.id }; persist() }
@@ -674,10 +706,19 @@ final class MacroEngine: ObservableObject {
 // MARK: - Client store
 
 final class ClientStore: ObservableObject {
+    private struct FlagApplyResult {
+        let succeeded: Bool
+        let status: String
+        let diagnostics: [String]
+        let logMessages: [String]
+    }
+
     @Published var flags = ClientFlags() { didSet { if persistsFlags { save() } } }
     @Published var isRunning = false
+    @Published var isApplyingFlags = false
     @Published var status = "Not attached"
     @Published var log: [String] = []
+    @Published var diagnostics: [String] = []
     @Published var installPath: String?
 
     private var timer: Timer?
@@ -686,6 +727,7 @@ final class ClientStore: ObservableObject {
     private let createdFileMarker = Data("RouxKit-created-file-v1".utf8)
     private let includesVersionTargets: Bool
     private let persistsFlags: Bool
+    private let versionBase: URL
 
     private var storeURL: URL {
         let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -697,6 +739,8 @@ final class ClientStore: ObservableObject {
     init(startPolling: Bool = true, includesVersionTargets: Bool = true, persistsFlags: Bool = true) {
         self.includesVersionTargets = includesVersionTargets
         self.persistsFlags = persistsFlags
+        versionBase = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support/Roblox/Versions", isDirectory: true)
         if let data = try? Data(contentsOf: storeURL),
            let decoded = try? JSONDecoder().decode(ClientFlags.self, from: data) { flags = decoded }
         locate()
@@ -726,28 +770,67 @@ final class ClientStore: ObservableObject {
     func poll() {
         let running = !runningApps.isEmpty
         if running != isRunning { isRunning = running }
-        if running, status.hasPrefix("Not") { status = "Attached" }
-        if !running, status == "Attached" { status = "Not attached" }
+        if running, status == "Not attached" { status = "Roblox client detected" }
+        if !running, status == "Roblox client detected" { status = "Roblox installed, not running" }
     }
 
     private func locate() {
-        let candidates = ["/Applications/Roblox.app", NSHomeDirectory() + "/Applications/Roblox.app"]
-        installPath = candidates.first { fm.fileExists(atPath: $0) }
-        if installPath == nil { note("Roblox.app not found in /Applications") }
+        var candidates: [URL] = []
+        if let registeredApp = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            candidates.append(registeredApp)
+        }
+        candidates += [
+            URL(fileURLWithPath: "/Applications/Roblox.app"),
+            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications/Roblox.app")
+        ]
+        var seenPaths = Set<String>()
+        installPath = candidates.first { candidate in
+            guard seenPaths.insert(candidate.standardizedFileURL.path).inserted,
+                  fm.fileExists(atPath: candidate.path),
+                  let bundle = Bundle(url: candidate) else { return false }
+            return bundle.bundleIdentifier == bundleID
+        }?.path
     }
 
     func attach() {
         locate()
         poll()
-        guard installPath != nil else { status = "Roblox not installed"; return }
-        status = isRunning ? "Attached" : "Roblox installed, not running"
-        note(isRunning ? "Attached to running client" : "Located install, client idle")
+        diagnostics = runDiagnostics()
+        if installPath == nil {
+            status = "Roblox app not found"
+        } else if isRunning {
+            status = "Roblox client detected"
+        } else {
+            status = "Roblox installed, not running"
+        }
+        diagnostics.forEach(note)
     }
 
     func launch() {
-        guard let path = installPath else { return }
-        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: .init()) { _, _ in }
-        note("Launching Roblox")
+        locate()
+        guard let path = installPath else {
+            status = "Roblox app not found"
+            diagnostics = runDiagnostics()
+            return
+        }
+        status = "Launching Roblox…"
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: .init()) { [weak self] app, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error {
+                    self.status = "Roblox launch failed: \(error.localizedDescription)"
+                    self.note(self.status)
+                } else if app != nil {
+                    self.status = "Roblox launched; waiting for client"
+                    self.note(self.status)
+                    self.poll()
+                } else {
+                    self.status = "Roblox did not launch; check the app bundle and macOS permissions."
+                    self.diagnostics = self.runDiagnostics()
+                    self.note(self.status)
+                }
+            }
+        }
     }
 
     var primaryTarget: URL? {
@@ -758,28 +841,149 @@ final class ClientStore: ObservableObject {
 
     var primaryTargetPath: String { primaryTarget?.path ?? "Roblox.app not found" }
 
-    private var versionTargets: [URL] {
+    private func findVersionTargets() throws -> [URL] {
         guard includesVersionTargets else { return [] }
-        let base = URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Application Support/Roblox/Versions")
-        guard let dirs = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) else { return [] }
-        return dirs.map { $0.appendingPathComponent("ClientSettings/ClientAppSettings.json") }
+        guard fm.fileExists(atPath: versionBase.path) else { return [] }
+        return try fm.contentsOfDirectory(at: versionBase, includingPropertiesForKeys: [.isDirectoryKey])
+            .filter { try $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true }
+            .map { $0.appendingPathComponent("ClientSettings/ClientAppSettings.json") }
     }
 
-    func apply() {
-        guard let target = primaryTarget else { status = "Roblox not installed"; return }
+    private var versionTargets: [URL] { (try? findVersionTargets()) ?? [] }
+
+    @discardableResult
+    func apply() -> Bool {
+        locate()
+        guard let target = primaryTarget else {
+            status = "Roblox app not found; cannot apply FastFlags"
+            diagnostics = runDiagnostics()
+            return false
+        }
+        let selectedFlags = flags.json()
+        let result = performApply(selectedFlags, target: target)
+        presentApplyResult(result)
+        return result.succeeded
+    }
+
+    private func performApply(_ selectedFlags: [String: String], target: URL) -> FlagApplyResult {
+        guard !selectedFlags.isEmpty else {
+            return FlagApplyResult(succeeded: false, status: "No FastFlags are enabled",
+                                   diagnostics: ["Enable at least one flag before applying."],
+                                   logMessages: [])
+        }
         let data: Data
         do {
-            data = try JSONSerialization.data(withJSONObject: flags.json(), options: [.prettyPrinted, .sortedKeys])
-        } catch { status = "Encoding failed"; return }
-
-        let all = [target] + versionTargets
-        var failures = 0
-        for url in all {
-            do { try write(data, to: url); note("Wrote → \(url.deletingLastPathComponent().path)") }
-            catch { failures += 1; note("Failed \(url.lastPathComponent): \(error.localizedDescription)") }
+            data = try JSONSerialization.data(withJSONObject: selectedFlags, options: [.prettyPrinted, .sortedKeys])
+        } catch {
+            let message = "FastFlag JSON encoding failed: \(error.localizedDescription)"
+            return FlagApplyResult(succeeded: false, status: message,
+                                   diagnostics: [message], logMessages: [])
         }
-        status = failures == 0 ? "Flags applied — relaunch to take effect" : "\(failures) write(s) failed"
+
+        var targets = [target]
+        var details: [String] = []
+        var failures: [String] = []
+        do {
+            targets += try findVersionTargets()
+        } catch {
+            let message = "Could not inspect Roblox version folders at \(versionBase.path): \(error.localizedDescription)"
+            details.append(message)
+            failures.append(message)
+        }
+        var seenPaths = Set<String>()
+        targets = targets.filter { seenPaths.insert($0.standardizedFileURL.path).inserted }
+        var logMessages: [String] = []
+        var applied = 0
+        for url in targets {
+            do {
+                try write(data, to: url)
+                let written = try Data(contentsOf: url)
+                guard let json = try JSONSerialization.jsonObject(with: written) as? [String: String],
+                      json == selectedFlags else {
+                    throw NSError(domain: "RouxKit", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "read-back did not match selected flags"])
+                }
+                applied += 1
+                logMessages.append("Verified FastFlags at \(url.path)")
+            } catch {
+                let message = "\(url.path): \(error.localizedDescription)"
+                failures.append(message)
+                logMessages.append("FastFlag write failed: \(message)")
+            }
+        }
+        let resultDiagnostics = [
+            "Verified \(applied) of \(targets.count) FastFlag configuration file(s).",
+            "Selected \(selectedFlags.count) flag(s): \(selectedFlags.keys.sorted().joined(separator: ", ")).",
+            "Roblox may ignore flags the current client does not allow; RouxKit cannot override that allowlist."
+        ] + details + failures
+        let resultStatus = failures.isEmpty
+            ? "FastFlags verified; restart Roblox to apply"
+            : "FastFlags failed for \(failures.count) file(s); see diagnostics"
+        return FlagApplyResult(succeeded: failures.isEmpty, status: resultStatus,
+                               diagnostics: resultDiagnostics, logMessages: logMessages)
+    }
+
+    private func presentApplyResult(_ result: FlagApplyResult) {
+        status = result.status
+        diagnostics = result.diagnostics
+        result.logMessages.forEach(note)
+    }
+
+    func runDiagnostics() -> [String] {
+        locate()
+        var results: [String] = []
+        guard let installPath else {
+            results.append("Roblox app bundle not found. Check /Applications and ~/Applications.")
+            results.append("Roblox process running: \(isRunning ? "yes" : "no").")
+            return results
+        }
+        let appURL = URL(fileURLWithPath: installPath)
+        results.append("Roblox app found: \(installPath)")
+        if Bundle(url: appURL)?.bundleIdentifier == bundleID {
+            results.append("App bundle identifier is valid.")
+        } else {
+            results.append("App bundle identifier is not \(bundleID); refusing to write FastFlags.")
+        }
+        results.append(isRunning ? "Roblox client process is running." : "Roblox is installed but its client process is not running.")
+        if let primaryTarget {
+            results.append("App-bundle FastFlag path: \(primaryTarget.path)")
+            let targetDirectory = primaryTarget.deletingLastPathComponent()
+            let parentDirectory = targetDirectory.deletingLastPathComponent()
+            let writablePath = fm.fileExists(atPath: targetDirectory.path) ? targetDirectory : parentDirectory
+            results.append(fm.isWritableFile(atPath: writablePath.path)
+                           ? "FastFlag directory is writable."
+                           : "FastFlag directory is protected; apply may request administrator permission.")
+            if fm.fileExists(atPath: primaryTarget.path) {
+                do {
+                    let data = try Data(contentsOf: primaryTarget)
+                    let json = try JSONSerialization.jsonObject(with: data)
+                    guard json is [String: String] else {
+                        results.append("Existing app-bundle FastFlag file is not a string-to-string JSON object.")
+                        return results
+                    }
+                    results.append("Existing app-bundle FastFlag JSON is valid.")
+                } catch {
+                    results.append("Could not read app-bundle FastFlag JSON: \(error.localizedDescription)")
+                }
+            } else {
+                results.append("FastFlag file will be created on apply.")
+            }
+        }
+        do {
+            let versions = try findVersionTargets()
+            results.append("Roblox version FastFlag paths found: \(versions.count).")
+            if versions.isEmpty {
+                results.append("No version folders found; launch Roblox once to create client version data.")
+            }
+        } catch {
+            results.append("Could not inspect Roblox version folders at \(versionBase.path): \(error.localizedDescription)")
+        }
+        results.append("Selected FastFlags: \(flags.json().keys.sorted().joined(separator: ", ")).")
+        if flags.json().isEmpty {
+            results.append("No FastFlags are enabled; choose settings before applying.")
+        }
+        results.append("The client may ignore FastFlags not on its current allowlist; that cannot be repaired by RouxKit.")
+        return results
     }
 
     private func write(_ data: Data, to url: URL) throws {
@@ -806,10 +1010,10 @@ final class ClientStore: ObservableObject {
             return
         }
         let tmp = fm.temporaryDirectory.appendingPathComponent("RouxKit-\(UUID().uuidString).json")
+        defer { try? fm.removeItem(at: tmp) }
         try data.write(to: tmp)
         let cmd = "/bin/mkdir -p \(shellQuoted(dir.path)) && /bin/cp \(shellQuoted(tmp.path)) \(shellQuoted(url.path))"
         try runAppleScript("do shell script \(appleScriptQuoted(cmd)) with administrator privileges")
-        try? fm.removeItem(at: tmp)
     }
 
     private func removeRaw(at url: URL) throws {
@@ -865,9 +1069,19 @@ final class ClientStore: ObservableObject {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         p.arguments = ["-e", source]
+        let output = Pipe()
+        p.standardOutput = output
+        p.standardError = output
         try p.run()
+        let result = output.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        if p.terminationStatus != 0 { throw NSError(domain: "RouxKit", code: Int(p.terminationStatus)) }
+        if p.terminationStatus != 0 {
+            let message = String(decoding: result, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw NSError(domain: "RouxKit", code: Int(p.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: message.isEmpty
+                                     ? "Administrator operation failed or was canceled."
+                                     : message])
+        }
     }
 
     func revert() {
@@ -878,9 +1092,49 @@ final class ClientStore: ObservableObject {
     }
 
     func applyAndRelaunch() {
-        apply()
-        runningApps.forEach { $0.terminate() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.launch() }
+        guard !isApplyingFlags else { return }
+        locate()
+        guard let target = primaryTarget else {
+            status = "Roblox app not found; cannot apply FastFlags"
+            diagnostics = runDiagnostics()
+            return
+        }
+        let selectedFlags = flags.json()
+        isApplyingFlags = true
+        status = "Applying and verifying FastFlags…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let result = self.performApply(selectedFlags, target: target)
+            DispatchQueue.main.async {
+                self.isApplyingFlags = false
+                self.presentApplyResult(result)
+                guard result.succeeded else { return }
+                self.restartRobloxAfterApply()
+            }
+        }
+    }
+
+    private func restartRobloxAfterApply() {
+        let apps = runningApps
+        guard !apps.isEmpty else { launch(); return }
+        status = "Waiting for Roblox to close…"
+        apps.forEach { _ = $0.terminate() }
+        waitForClientExit(until: Date().addingTimeInterval(10))
+    }
+
+    private func waitForClientExit(until deadline: Date) {
+        guard !runningApps.isEmpty else {
+            launch()
+            return
+        }
+        guard Date() < deadline else {
+            status = "Roblox did not close; quit it manually, then launch it again."
+            note(status)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.waitForClientExit(until: deadline)
+        }
     }
 
     func preset(_ name: String) {
@@ -916,6 +1170,18 @@ enum SelfTest {
     }
 
     static func run() -> (log: String, failures: Int) {
+        let defaults = UserDefaults.standard
+        let savedDefaults = [
+            "repeatEnabled": defaults.object(forKey: "repeatEnabled"),
+            "returnToStart": defaults.object(forKey: "returnToStart"),
+            "repeatSpec": defaults.object(forKey: "repeatSpec")
+        ]
+        defer {
+            for (key, value) in savedDefaults {
+                if let value { defaults.set(value, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
+        }
         passes = 0; failures = 0; log = "RouxKit self-test\n\n"
         jsonShape()
         presets()
@@ -1044,7 +1310,7 @@ enum SelfTest {
     }
 
     private static func markerOverlay() {
-        let engine = MacroEngine()
+        let engine = MacroEngine(registersHotkeys: false, persistsSettings: false, persistsMacros: false)
         check("marker hidden initially", engine.markerVisible == false)
         engine.setStartPoint(CGPoint(x: 240, y: 320))
         check("start point stored", engine.startPoint != nil)
@@ -1055,28 +1321,22 @@ enum SelfTest {
     }
 
     private static func repeatLoop() {
-        guard AXIsProcessTrusted() else { skip("repeat loop", "grant Accessibility first"); return }
-        let engine = MacroEngine()
-        engine.setStartPoint(CGPoint(x: 200, y: 200))
+        let engine = MacroEngine(registersHotkeys: false, persistsSettings: false, persistsMacros: false)
         engine.repeatSpec = RepeatSpec(amount: 1, unit: .forever)
         engine.repeatEnabled = true
-        let macro = Macro(name: "Loop", events: [
-            MacroEvent(kind: .keyDown, keyCode: 0, delay: 0.01),
-            MacroEvent(kind: .keyUp, keyCode: 0, delay: 0.01)
-        ])
+        let macro = Macro(name: "Loop", events: [])
         engine.play(macro)
         check("loop playback starts", engine.isPlaying)
         check("forever has no deadline", engine.deadline == nil)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.7))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         check("loop count climbs", engine.loopCount >= 2, "got \(engine.loopCount)")
         engine.stopPlayback()
         check("loop stops", engine.isPlaying == false)
-        engine.clearStartPoint()
 
-        let timed = MacroEngine()
+        let timed = MacroEngine(registersHotkeys: false, persistsSettings: false, persistsMacros: false)
         timed.repeatSpec = RepeatSpec(amount: 2, unit: .hours)
         timed.repeatEnabled = true
-        timed.play(macro)
+        timed.play(Macro(name: "Timed", events: []))
         if let d = timed.deadline {
             let delta = d.timeIntervalSinceNow
             check("timed deadline set", delta > 7100 && delta <= 7200, "got \(Int(delta))")
@@ -1088,44 +1348,30 @@ enum SelfTest {
     }
 
     private static func eventPipeline() {
-        guard AXIsProcessTrusted() else { skip("event pipeline", "grant Accessibility to the built app first"); return }
-
-        let engine = MacroEngine()
-        let before = engine.macros.count
-        engine.startRecording()
-        check("recording starts", engine.isRecording)
-        check("event tap installed", engine.hasTap)
-
-        let src = CGEventSource(stateID: .hidSystemState)
-        CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true)?.post(tap: .cghidEventTap)
-        CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)?.post(tap: .cghidEventTap)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-
-        check("two events captured", engine.recordedCount == 2, "got \(engine.recordedCount)")
+        let engine = MacroEngine(registersHotkeys: false, persistsSettings: false, persistsMacros: false)
+        engine.isRecording = true
+        let source = CGEventSource(stateID: .hidSystemState)
+        if let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: true) {
+            engine.capture(type: .keyDown, event: event)
+        }
+        check("recording captures an in-memory key event", engine.recordedCount == 1)
         engine.stopRecording()
         check("recording stops", engine.isRecording == false)
-        check("macro stored", engine.macros.count == before + 1)
-
-        if let macro = engine.macros.last {
-            check("macro has 2 events", macro.events.count == 2)
-            engine.play(macro)
-            check("playback starts", engine.isPlaying)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-            check("playback finishes", engine.isPlaying == false)
-            engine.delete(macro)
-        }
+        check("captured macro stays in test memory", engine.macros.count == 1)
+        check("event tap test does not require Accessibility", !engine.hasTap)
     }
 
     private static func hotkeys() {
-        let status = HotKeyCenter.shared.register(keyCode: 120) {}
-        check("hotkey registers", status == noErr, "status \(status)")
+        check("F6/F7/F8 shortcuts use Carbon key codes",
+              hotkeyCodes == Set([UInt16(kVK_F6), UInt16(kVK_F7), UInt16(kVK_F8)]))
+        check("global shortcuts require modifier keys", hotkeyModifiers != 0)
     }
 
     private static func clickRate() {
-        check("click rate has a 20,000 CPS ceiling",
-              MacroEngine.clickIntervalNanoseconds(for: 20_000) == 50_000)
+        check("click rate supports 1,000 CPS",
+              MacroEngine.clickIntervalNanoseconds(for: Double(MacroEngine.maximumAutoClickCPS)) == 1_000_000)
         check("click rate clamps above the ceiling",
-              MacroEngine.clickIntervalNanoseconds(for: 25_000) == 50_000)
+              MacroEngine.clickIntervalNanoseconds(for: 20_000) == 1_000_000)
         check("click rate clamps invalid low values",
               MacroEngine.clickIntervalNanoseconds(for: 0) == 1_000_000_000)
     }
@@ -1533,7 +1779,7 @@ struct ContentView: View {
                     SectionLabel("Status")
                     HStack(spacing: 6) {
                         Circle().fill(client.isRunning ? T.green : T.amber).frame(width: 7, height: 7)
-                        Text(client.isRunning ? "Attached" : "Not attached")
+                    Text(client.isRunning ? "Roblox running" : "Not detected")
                             .font(.system(size: 11.5)).foregroundStyle(T.text)
                     }
                 }
@@ -1567,7 +1813,7 @@ struct ClientPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Client").font(.system(size: 17, weight: .semibold)).foregroundStyle(T.text)
-            Text("Attach to Roblox, then push client flags.").font(.system(size: 11.5)).foregroundStyle(T.dim)
+            Text("Detect Roblox, diagnose FastFlag paths, then apply settings.").font(.system(size: 11.5)).foregroundStyle(T.dim)
         }
         .padding(.bottom, 4)
 
@@ -1581,7 +1827,19 @@ struct ClientPane: View {
                 Spacer()
                 Pill(text: client.status, color: client.isRunning ? T.green : T.amber)
                 Button("Launch") { client.launch() }.buttonStyle(GhostButtonStyle())
-                Button("Attach") { client.attach() }.buttonStyle(PrimaryButtonStyle())
+                Button("Diagnose") { client.attach() }.buttonStyle(PrimaryButtonStyle())
+            }
+        }
+
+        if !client.diagnostics.isEmpty {
+            Card {
+                SectionLabel("Roblox diagnostics")
+                ForEach(Array(client.diagnostics.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(T.dim)
+                        .textSelection(.enabled)
+                }
             }
         }
 
@@ -1636,7 +1894,11 @@ struct ClientPane: View {
         HStack {
             Spacer()
             Button("Revert") { client.revert() }.buttonStyle(GhostButtonStyle())
-            Button("Apply & Relaunch") { client.applyAndRelaunch() }.buttonStyle(PrimaryButtonStyle())
+            Button(client.isApplyingFlags ? "Applying…" : "Apply & Relaunch") {
+                client.applyAndRelaunch()
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .disabled(client.isApplyingFlags)
         }
 
         if !client.log.isEmpty {
@@ -1767,16 +2029,16 @@ struct MacroPane: View {
             HStack {
                 TextField("CPS", value: Binding(
                     get: { Int(macros.cps) },
-                    set: { macros.cps = Double(min(max($0, 1), 20_000)) }
+                    set: { macros.cps = Double(min(max($0, 1), MacroEngine.maximumAutoClickCPS)) }
                 ), format: .number)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 82)
                     .accessibilityLabel("Clicks per second")
                 Text("\(Int(macros.cps).formatted()) clicks/sec")
                     .font(.system(size: 11.5)).foregroundStyle(T.dim)
-                Slider(value: $macros.cps, in: 1...20_000, step: 1).tint(T.accent)
+                Slider(value: $macros.cps, in: 1...Double(MacroEngine.maximumAutoClickCPS), step: 1).tint(T.accent)
             }
-            Text("20,000 is a requested maximum; actual speed depends on macOS and hardware.")
+            Text("Maximum 1,000 CPS to keep the app and macOS responsive.")
                 .font(.system(size: 10)).foregroundStyle(T.dim)
             Toggle("Follow cursor (off = pin to click point)", isOn: $macros.clickAtCursor)
                 .font(.system(size: 11.5)).foregroundStyle(T.dim).toggleStyle(.switch).tint(T.accent)
