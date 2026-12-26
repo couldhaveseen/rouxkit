@@ -705,6 +705,19 @@ final class MacroEngine: ObservableObject {
 
 // MARK: - Client store
 
+enum RobloxAppIdentity {
+    static let bundleIdentifiers = ["com.roblox.RobloxPlayer", "com.roblox.client"]
+
+    static func supports(bundleIdentifier: String?) -> Bool {
+        guard let bundleIdentifier else { return false }
+        return bundleIdentifiers.contains(bundleIdentifier)
+    }
+
+    static func supports(bundle: Bundle?) -> Bool {
+        supports(bundleIdentifier: bundle?.bundleIdentifier)
+    }
+}
+
 final class ClientStore: ObservableObject {
     private struct FlagApplyResult {
         let succeeded: Bool
@@ -723,7 +736,6 @@ final class ClientStore: ObservableObject {
 
     private var timer: Timer?
     private let fm = FileManager.default
-    private let bundleID = "com.roblox.client"
     private let createdFileMarker = Data("RouxKit-created-file-v1".utf8)
     private let includesVersionTargets: Bool
     private let persistsFlags: Bool
@@ -764,7 +776,9 @@ final class ClientStore: ObservableObject {
     }
 
     var runningApps: [NSRunningApplication] {
-        NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == bundleID }
+        NSWorkspace.shared.runningApplications.filter {
+            RobloxAppIdentity.supports(bundleIdentifier: $0.bundleIdentifier)
+        }
     }
 
     func poll() {
@@ -775,20 +789,27 @@ final class ClientStore: ObservableObject {
     }
 
     private func locate() {
-        var candidates: [URL] = []
-        if let registeredApp = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            candidates.append(registeredApp)
+        var candidates = RobloxAppIdentity.bundleIdentifiers.compactMap {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
         }
-        candidates += [
-            URL(fileURLWithPath: "/Applications/Roblox.app"),
-            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications/Roblox.app")
+        let applicationDirectories = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Applications", isDirectory: true)
         ]
+        for directory in applicationDirectories {
+            candidates.append(directory.appendingPathComponent("Roblox.app", isDirectory: true))
+            if let apps = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
+                                                      options: [.skipsHiddenFiles]) {
+                candidates += apps.filter { $0.pathExtension == "app" }
+            }
+        }
         var seenPaths = Set<String>()
         installPath = candidates.first { candidate in
             guard seenPaths.insert(candidate.standardizedFileURL.path).inserted,
                   fm.fileExists(atPath: candidate.path),
                   let bundle = Bundle(url: candidate) else { return false }
-            return bundle.bundleIdentifier == bundleID
+            return RobloxAppIdentity.supports(bundle: bundle)
         }?.path
     }
 
@@ -938,16 +959,17 @@ final class ClientStore: ObservableObject {
         locate()
         var results: [String] = []
         guard let installPath else {
-            results.append("Roblox app bundle not found. Check /Applications and ~/Applications.")
+            results.append("Supported Roblox app bundle not found. Checked Launch Services, /Applications, and ~/Applications.")
+            results.append("Supported bundle IDs: \(RobloxAppIdentity.bundleIdentifiers.joined(separator: ", ")).")
             results.append("Roblox process running: \(isRunning ? "yes" : "no").")
             return results
         }
         let appURL = URL(fileURLWithPath: installPath)
         results.append("Roblox app found: \(installPath)")
-        if Bundle(url: appURL)?.bundleIdentifier == bundleID {
-            results.append("App bundle identifier is valid.")
+        if RobloxAppIdentity.supports(bundle: Bundle(url: appURL)) {
+            results.append("App bundle identifier is supported.")
         } else {
-            results.append("App bundle identifier is not \(bundleID); refusing to write FastFlags.")
+            results.append("App bundle identifier is not supported; refusing to write FastFlags.")
         }
         results.append(isRunning ? "Roblox client process is running." : "Roblox is installed but its client process is not running.")
         if let primaryTarget {
@@ -1190,6 +1212,7 @@ enum SelfTest {
         passes = 0; failures = 0; log = "RouxKit self-test\n\n"
         jsonShape()
         presets()
+        robloxAppIdentity()
         clientChanger()
         macroCodec()
         repeatMath()
@@ -1264,7 +1287,7 @@ enum SelfTest {
         let backup = target.appendingPathExtension("bak")
         check("original backup preserved", (try? Data(contentsOf: backup)) == original)
         store.flags.fpsTarget = 60
-        store.apply()
+        store.apply(to: target)
         check("reapply keeps original backup", (try? Data(contentsOf: backup)) == original)
 
         store.revert()
@@ -1286,6 +1309,15 @@ enum SelfTest {
         createdStore.revert()
         check("created flag file removed", !fm.fileExists(atPath: createdTarget.path))
         try? fm.removeItem(at: createdRoot.deletingLastPathComponent())
+    }
+
+    private static func robloxAppIdentity() {
+        check("recognizes current macOS Roblox bundle ID",
+              RobloxAppIdentity.supports(bundleIdentifier: "com.roblox.RobloxPlayer"))
+        check("recognizes legacy Roblox bundle ID",
+              RobloxAppIdentity.supports(bundleIdentifier: "com.roblox.client"))
+        check("rejects unrelated Roblox apps",
+              !RobloxAppIdentity.supports(bundleIdentifier: "com.roblox.RobloxStudio"))
     }
 
     private static func macroCodec() {
@@ -1485,7 +1517,6 @@ enum SelfTest {
 
 enum RouxKitUninstaller {
     private static let bundleID = "ai.venice.rouxkit"
-    private static let robloxBundleID = "com.roblox.client"
 
     static func locations(bundleURL: URL, homeDirectory: URL) -> [URL]? {
         guard bundleURL.pathExtension == "app", bundleURL.lastPathComponent == "RouxKit.app" else {
@@ -1523,7 +1554,7 @@ enum RouxKitUninstaller {
         }
 
         let runningRoblox = NSWorkspace.shared.runningApplications
-            .filter { $0.bundleIdentifier == robloxBundleID }
+            .filter { RobloxAppIdentity.supports(bundleIdentifier: $0.bundleIdentifier) }
         runningRoblox.forEach { _ = $0.terminate() }
         let deadline = Date().addingTimeInterval(5)
         while runningRoblox.contains(where: { !$0.isTerminated }) && Date() < deadline {
@@ -1853,7 +1884,7 @@ struct ClientPane: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Roblox").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(T.text)
-                    Text(client.installPath ?? "Not found in /Applications")
+                    Text(client.installPath ?? "Roblox app not found")
                         .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(T.dim).lineLimit(1)
                 }
                 Spacer()

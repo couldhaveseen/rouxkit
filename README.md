@@ -1,12 +1,12 @@
 # RouxKit
 
-RouxKit is a macOS 13+ SwiftUI app. Build the universal app with:
+RouxKit is a macOS 13+ SwiftUI app. It detects Roblox apps using the current macOS bundle ID and a legacy ID; Windows Roblox and clients with a different bundle ID are not supported. Build the universal app with:
 
 ```sh
 bash ./build.sh
 ```
 
-The app icon and sidebar logo are generated from `Resources/RouxKitLogo.jpg`. The icon artwork is centered and fitted to the square macOS icon canvas.
+The app icon and sidebar logo are generated from `Resources/RouxKitLogo.jpg`. The app icon leaves safe margins so its artwork fits inside macOS's rounded icon corners.
 
 Global macro shortcuts are **Control-Option-F6** to record/stop, **Control-Option-F7** to play the latest macro, and **Control-Option-F8** to toggle auto-clicking. These avoid conflicts with macOS function-key and media-key behavior. Registration errors appear in the Macros tab.
 
