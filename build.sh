@@ -5,15 +5,18 @@ cd "$(dirname "$0")"
 APP="RouxKit.app"
 SRC="Sources/RouxKit.swift"
 PLIST="Resources/info.plist"
+LOGO="Resources/RouxKitLogo.jpg"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/RouxKit.XXXXXX")"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
 [ -f "$SRC" ]   || { echo "missing $SRC"; exit 1; }
 [ -f "$PLIST" ] || { echo "missing $PLIST"; exit 1; }
+[ -f "$LOGO" ]  || { echo "missing $LOGO"; exit 1; }
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$PLIST" "$APP/Contents/Info.plist"
+cp "$LOGO" "$APP/Contents/Resources/"
 
 build_arch() {
   local arch="$1"

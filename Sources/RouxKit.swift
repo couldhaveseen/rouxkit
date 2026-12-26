@@ -285,7 +285,8 @@ struct ClientFlags: Codable, Equatable {
 
 // MARK: - Hotkeys
 
-private let hotkeyCodes: Set<UInt16> = [97, 98, 100] // F6, F7, F8
+private let hotkeyCodes: Set<UInt16> = [UInt16(kVK_F6), UInt16(kVK_F7), UInt16(kVK_F8)]
+private let hotkeyModifiers = UInt32(controlKey | optionKey)
 
 final class HotKeyCenter {
     static let shared = HotKeyCenter()
@@ -296,28 +297,32 @@ final class HotKeyCenter {
 
     @discardableResult
     func register(keyCode: UInt32, handler: @escaping () -> Void) -> OSStatus {
-        install()
+        let installStatus = install()
+        guard installStatus == noErr else { return installStatus }
         let id = nextID; nextID += 1
         var ref: EventHotKeyRef?
         let hkID = EventHotKeyID(signature: OSType(0x52584B54), id: id)
-        let status = RegisterEventHotKey(keyCode, 0, hkID, GetApplicationEventTarget(), 0, &ref)
+        let status = RegisterEventHotKey(keyCode, hotkeyModifiers, hkID,
+                                         GetApplicationEventTarget(), 0, &ref)
         if status == noErr, let ref { refs.append(ref); handlers[id] = handler }
         return status
     }
 
-    private func install() {
-        guard !installed else { return }
-        installed = true
+    private func install() -> OSStatus {
+        guard !installed else { return noErr }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
                                  eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+        let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
             var hkID = EventHotKeyID()
-            GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                              EventParamType(typeEventHotKeyID), nil,
-                              MemoryLayout<EventHotKeyID>.size, nil, &hkID)
+            let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                           EventParamType(typeEventHotKeyID), nil,
+                                           MemoryLayout<EventHotKeyID>.size, nil, &hkID)
+            guard status == noErr else { return status }
             HotKeyCenter.shared.dispatch(hkID.id)
             return noErr
         }, 1, &spec, nil, nil)
+        if status == noErr { installed = true }
+        return status
     }
 
     fileprivate func dispatch(_ id: UInt32) {
@@ -341,8 +346,12 @@ final class MacroEngine: ObservableObject {
     @Published var isPlaying = false
     @Published var recordedCount = 0
     @Published var autoClicking = false
-    @Published var cps: Double = 12
-    @Published var clickAtCursor = true
+    @Published var cps: Double = 12 {
+        didSet { if autoClicking { scheduleClick() } }
+    }
+    @Published var clickAtCursor = true {
+        didSet { if autoClicking { scheduleClick() } }
+    }
     @Published var trusted = AXIsProcessTrusted()
     @Published var lastError: String?
 
@@ -361,7 +370,8 @@ final class MacroEngine: ObservableObject {
     private var buffer: [MacroEvent] = []
     private var lastStamp = Date()
     private var playback: Task<Void, Never>?
-    private var clickTimer: Timer?
+    private var clickTimer: DispatchSourceTimer?
+    private let clickQueue = DispatchQueue(label: "ai.venice.rouxkit.autoclick", qos: .userInteractive)
     private var countdownTimer: Timer?
     private var progressTimer: Timer?
     private var fixedPoint = CGPoint.zero
@@ -381,9 +391,25 @@ final class MacroEngine: ObservableObject {
         if let data = d.data(forKey: "repeatSpec"),
            let spec = try? JSONDecoder().decode(RepeatSpec.self, from: data) { repeatSpec = spec }
 
-        HotKeyCenter.shared.register(keyCode: 97) { [weak self] in self?.toggleRecording() }
-        HotKeyCenter.shared.register(keyCode: 98) { [weak self] in self?.playLatest() }
-        HotKeyCenter.shared.register(keyCode: 100) { [weak self] in self?.toggleAutoClick() }
+        var hotkeyErrors: [String] = []
+        let registrations: [(UInt32, String, () -> Void)] = [
+            (UInt32(kVK_F6), "Record/stop (Control-Option-F6)", { [weak self] in self?.toggleRecording() }),
+            (UInt32(kVK_F7), "Play last (Control-Option-F7)", { [weak self] in self?.playLatest() }),
+            (UInt32(kVK_F8), "Auto-click (Control-Option-F8)", { [weak self] in self?.toggleAutoClick() })
+        ]
+        for (keyCode, label, handler) in registrations {
+            let status = HotKeyCenter.shared.register(keyCode: keyCode, handler: handler)
+            if status != noErr { hotkeyErrors.append("\(label): OSStatus \(status)") }
+        }
+        if !hotkeyErrors.isEmpty {
+            lastError = "Some global shortcuts could not be registered. \(hotkeyErrors.joined(separator: "; "))"
+        }
+    }
+
+    deinit {
+        clickTimer?.cancel()
+        countdownTimer?.invalidate()
+        progressTimer?.invalidate()
     }
 
     var hasTap: Bool { tap != nil }
@@ -601,20 +627,40 @@ final class MacroEngine: ObservableObject {
     }
 
     private func scheduleClick() {
-        clickTimer?.invalidate()
-        let interval = max(1.0 / max(cps, 1), 0.01)
-        clickTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            let p = self.clickAtCursor ? StartMarker.flip(NSEvent.mouseLocation) : self.fixedPoint
-            let src = CGEventSource(stateID: .hidSystemState)
-            CGEvent(mouseEventSource: src, mouseType: .leftMouseDown,
-                    mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-            CGEvent(mouseEventSource: src, mouseType: .leftMouseUp,
-                    mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        clickTimer?.cancel()
+        let interval = Self.clickIntervalNanoseconds(for: cps)
+        let followsCursor = clickAtCursor
+        let point = fixedPoint
+        let timer = DispatchSource.makeTimerSource(queue: clickQueue)
+        timer.schedule(deadline: .now(), repeating: .nanoseconds(interval), leeway: .nanoseconds(0))
+        timer.setEventHandler {
+            let currentPoint = followsCursor ? (CGEvent(source: nil)?.location ?? point) : point
+            Self.postClick(at: currentPoint)
         }
+        clickTimer = timer
+        timer.resume()
     }
 
-    func stopAutoClick() { clickTimer?.invalidate(); clickTimer = nil; autoClicking = false }
+    static func clickIntervalNanoseconds(for requestedCPS: Double) -> Int {
+        let boundedCPS = requestedCPS.isFinite ? min(max(requestedCPS, 1), 20_000) : 1
+        return 1_000_000_000 / Int(boundedCPS.rounded())
+    }
+
+    private static func postClick(at point: CGPoint) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown,
+                                 mouseCursorPosition: point, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp,
+                               mouseCursorPosition: point, mouseButton: .left) else { return }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+
+    func stopAutoClick() {
+        clickTimer?.cancel()
+        clickTimer = nil
+        autoClicking = false
+    }
 
     func delete(_ macro: Macro) { macros.removeAll { $0.id == macro.id }; persist() }
 
@@ -628,7 +674,7 @@ final class MacroEngine: ObservableObject {
 // MARK: - Client store
 
 final class ClientStore: ObservableObject {
-    @Published var flags = ClientFlags() { didSet { save() } }
+    @Published var flags = ClientFlags() { didSet { if persistsFlags { save() } } }
     @Published var isRunning = false
     @Published var status = "Not attached"
     @Published var log: [String] = []
@@ -637,6 +683,9 @@ final class ClientStore: ObservableObject {
     private var timer: Timer?
     private let fm = FileManager.default
     private let bundleID = "com.roblox.client"
+    private let createdFileMarker = Data("RouxKit-created-file-v1".utf8)
+    private let includesVersionTargets: Bool
+    private let persistsFlags: Bool
 
     private var storeURL: URL {
         let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -645,13 +694,17 @@ final class ClientStore: ObservableObject {
         return dir.appendingPathComponent("flags.json")
     }
 
-    init() {
+    init(startPolling: Bool = true, includesVersionTargets: Bool = true, persistsFlags: Bool = true) {
+        self.includesVersionTargets = includesVersionTargets
+        self.persistsFlags = persistsFlags
         if let data = try? Data(contentsOf: storeURL),
            let decoded = try? JSONDecoder().decode(ClientFlags.self, from: data) { flags = decoded }
         locate()
         poll()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.poll()
+        if startPolling {
+            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                self?.poll()
+            }
         }
     }
 
@@ -706,6 +759,7 @@ final class ClientStore: ObservableObject {
     var primaryTargetPath: String { primaryTarget?.path ?? "Roblox.app not found" }
 
     private var versionTargets: [URL] {
+        guard includesVersionTargets else { return [] }
         let base = URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent("Library/Application Support/Roblox/Versions")
         guard let dirs = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) else { return [] }
@@ -732,22 +786,79 @@ final class ClientStore: ObservableObject {
         let dir = url.deletingLastPathComponent()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        if let existing = try? Data(contentsOf: url) {
-            try? existing.write(to: url.appendingPathExtension("bak"), options: .atomic)
+        let backup = url.appendingPathExtension("bak")
+        if !fm.fileExists(atPath: backup.path) {
+            let original: Data
+            if fm.fileExists(atPath: url.path) {
+                original = try Data(contentsOf: url)
+            } else {
+                original = createdFileMarker
+            }
+            try writeRaw(original, to: backup)
         }
+        try writeRaw(data, to: url)
+    }
+
+    private func writeRaw(_ data: Data, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
         if fm.isWritableFile(atPath: dir.path) {
             try data.write(to: url, options: .atomic)
             return
         }
         let tmp = fm.temporaryDirectory.appendingPathComponent("RouxKit-\(UUID().uuidString).json")
         try data.write(to: tmp)
-        let cmd = "mkdir -p \(quoted(dir.path)) && cp \(quoted(tmp.path)) \(quoted(url.path))"
-        try runAppleScript("do shell script \(quoted(cmd)) with administrator privileges")
+        let cmd = "/bin/mkdir -p \(shellQuoted(dir.path)) && /bin/cp \(shellQuoted(tmp.path)) \(shellQuoted(url.path))"
+        try runAppleScript("do shell script \(appleScriptQuoted(cmd)) with administrator privileges")
         try? fm.removeItem(at: tmp)
     }
 
-    private func quoted(_ path: String) -> String {
-        "\\\"" + path.replacingOccurrences(of: "\\", with: "\\\\") + "\\\""
+    private func removeRaw(at url: URL) throws {
+        guard fm.fileExists(atPath: url.path) else { return }
+        if fm.isWritableFile(atPath: url.deletingLastPathComponent().path) {
+            try fm.removeItem(at: url)
+            return
+        }
+        let cmd = "/bin/rm -f \(shellQuoted(url.path))"
+        try runAppleScript("do shell script \(appleScriptQuoted(cmd)) with administrator privileges")
+    }
+
+    func restoreManagedFiles() -> (restored: Int, removed: Int, failures: [String]) {
+        var restored = 0
+        var removed = 0
+        var failures: [String] = []
+        let targets = ([primaryTarget].compactMap { $0 } + versionTargets)
+        var seenPaths = Set<String>()
+        let uniqueTargets = targets.filter { seenPaths.insert($0.standardizedFileURL.path).inserted }
+
+        for target in uniqueTargets {
+            let backup = target.appendingPathExtension("bak")
+            guard fm.fileExists(atPath: backup.path) else { continue }
+            do {
+                let saved = try Data(contentsOf: backup)
+                if saved == createdFileMarker {
+                    try removeRaw(at: target)
+                    removed += 1
+                } else {
+                    try writeRaw(saved, to: target)
+                    restored += 1
+                }
+                try removeRaw(at: backup)
+            } catch {
+                failures.append("\(target.path): \(error.localizedDescription)")
+            }
+        }
+        return (restored, removed, failures)
+    }
+
+    private func shellQuoted(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func appleScriptQuoted(_ value: String) -> String {
+        let escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
     }
 
     private func runAppleScript(_ source: String) throws {
@@ -760,16 +871,10 @@ final class ClientStore: ObservableObject {
     }
 
     func revert() {
-        guard let target = primaryTarget else { return }
-        let backup = target.appendingPathExtension("bak")
-        if fm.fileExists(atPath: backup.path), let data = try? Data(contentsOf: backup) {
-            try? write(data, to: target)
-            note("Restored previous ClientAppSettings.json")
-        } else {
-            try? fm.removeItem(at: target)
-            note("Removed ClientAppSettings.json (engine defaults)")
-        }
-        status = "Reverted"
+        let result = restoreManagedFiles()
+        result.failures.forEach { note("Failed to revert: \($0)") }
+        note("Reverted \(result.restored) Roblox flag file(s); removed \(result.removed) RouxKit-created file(s)")
+        status = result.failures.isEmpty ? "Reverted" : "\(result.failures.count) revert(s) failed"
     }
 
     func applyAndRelaunch() {
@@ -821,6 +926,9 @@ enum SelfTest {
         repeatLoop()
         eventPipeline()
         hotkeys()
+        clickRate()
+        uninstallerPaths()
+        installer()
         accessibility()
         log += "\n\(passes) passed, \(failures) failed"
         return (log, failures)
@@ -849,7 +957,7 @@ enum SelfTest {
     }
 
     private static func presets() {
-        let store = ClientStore()
+        let store = ClientStore(startPolling: false, includesVersionTargets: false, persistsFlags: false)
         store.preset("Max FPS")
         check("max fps preset raises cap", store.flags.fpsTarget == 360)
         check("max fps preset uses valid msaa", store.flags.msaa == 1)
@@ -865,10 +973,12 @@ enum SelfTest {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let target = dir.appendingPathComponent("ClientAppSettings.json")
 
-        let store = ClientStore()
+        let store = ClientStore(startPolling: false, includesVersionTargets: false, persistsFlags: false)
         store.installPath = root.path
         check("target path resolves", store.primaryTarget?.path == target.path)
 
+        let original = Data("{\"custom\":\"keep\"}".utf8)
+        try? original.write(to: target)
         store.flags.fpsTarget = 120
         store.apply()
         check("flag file created", fm.fileExists(atPath: target.path))
@@ -879,21 +989,30 @@ enum SelfTest {
         check("written file is valid json", written != nil)
         check("written value matches slider", written?["DFIntTaskSchedulerTargetFps"] == "120")
 
+        let backup = target.appendingPathExtension("bak")
+        check("original backup preserved", (try? Data(contentsOf: backup)) == original)
         store.flags.fpsTarget = 60
         store.apply()
-        check("backup created on second apply",
-              fm.fileExists(atPath: target.appendingPathExtension("bak").path))
+        check("reapply keeps original backup", (try? Data(contentsOf: backup)) == original)
 
         store.revert()
-        let restored = (try? Data(contentsOf: target)).flatMap {
-            (try? JSONSerialization.jsonObject(with: $0)) as? [String: String]
-        }
-        check("revert restores prior file", restored?["DFIntTaskSchedulerTargetFps"] == "120")
+        check("revert restores original file", (try? Data(contentsOf: target)) == original)
 
         store.revert()
         check("second revert is safe", true)
 
         try? fm.removeItem(at: root.deletingLastPathComponent())
+
+        let createdRoot = fm.temporaryDirectory.appendingPathComponent("RouxKitCreatedTest-\(UUID().uuidString)/Roblox.app")
+        let createdTarget = createdRoot.appendingPathComponent("Contents/MacOS/ClientSettings/ClientAppSettings.json")
+        let createdStore = ClientStore(startPolling: false, includesVersionTargets: false, persistsFlags: false)
+        createdStore.installPath = createdRoot.path
+        createdStore.apply()
+        check("created flag file has a cleanup marker",
+              fm.fileExists(atPath: createdTarget.appendingPathExtension("bak").path))
+        createdStore.revert()
+        check("created flag file removed", !fm.fileExists(atPath: createdTarget.path))
+        try? fm.removeItem(at: createdRoot.deletingLastPathComponent())
     }
 
     private static func macroCodec() {
@@ -1002,9 +1121,320 @@ enum SelfTest {
         check("hotkey registers", status == noErr, "status \(status)")
     }
 
+    private static func clickRate() {
+        check("click rate has a 20,000 CPS ceiling",
+              MacroEngine.clickIntervalNanoseconds(for: 20_000) == 50_000)
+        check("click rate clamps above the ceiling",
+              MacroEngine.clickIntervalNanoseconds(for: 25_000) == 50_000)
+        check("click rate clamps invalid low values",
+              MacroEngine.clickIntervalNanoseconds(for: 0) == 1_000_000_000)
+    }
+
+    private static func uninstallerPaths() {
+        let home = URL(fileURLWithPath: "/tmp/rouxkit-uninstall-test", isDirectory: true)
+        let bundle = URL(fileURLWithPath: "/Applications/RouxKit.app", isDirectory: true)
+        let paths = RouxKitUninstaller.locations(bundleURL: bundle, homeDirectory: home) ?? []
+        check("uninstaller includes current and installed app bundles",
+              paths.contains(bundle) &&
+              paths.contains(home.appendingPathComponent("Applications/RouxKit.app")) &&
+              paths.contains(URL(fileURLWithPath: "/Applications/RouxKit.app")))
+        check("uninstaller includes RouxKit support data",
+              paths.contains(home.appendingPathComponent("Library/Application Support/RouxKit")))
+        check("uninstaller refuses unrelated apps",
+              RouxKitUninstaller.locations(
+                bundleURL: URL(fileURLWithPath: "/Applications/Other.app"),
+                homeDirectory: home
+              ) == nil)
+    }
+
+    private static func installer() {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("RouxKitInstallTest-\(UUID().uuidString)")
+        let source = root.appendingPathComponent("Build/RouxKit.app")
+        let destination = root.appendingPathComponent("Home/Applications/RouxKit.app")
+        let oldSystemInstall = root.appendingPathComponent("SystemApps/RouxKit.app")
+        let home = root.appendingPathComponent("Home", isDirectory: true)
+        let systemApplications = root.appendingPathComponent("SystemApps", isDirectory: true)
+        do {
+            try createTestAppBundle(at: source, version: "1.2.0", fileManager: fm)
+            try createTestAppBundle(at: destination, version: "1.0.0", fileManager: fm)
+            try createTestAppBundle(at: oldSystemInstall, version: "1.1.0", fileManager: fm)
+            let result = RouxKitInstaller.install(
+                bundleURL: source,
+                homeDirectory: home,
+                applicationsDirectory: systemApplications,
+                fileManager: fm
+            )
+            let installedVersion = Bundle(url: destination)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            check("install replaces an older user install", result.failures == 0 && installedVersion == "1.2.0")
+            check("install permanently removes an older system install",
+                  !fm.fileExists(atPath: oldSystemInstall.path))
+
+            let cleanHome = root.appendingPathComponent("CleanHome", isDirectory: true)
+            let cleanResult = RouxKitInstaller.install(
+                bundleURL: source,
+                homeDirectory: cleanHome,
+                applicationsDirectory: root.appendingPathComponent("EmptySystemApps", isDirectory: true),
+                fileManager: fm
+            )
+            let cleanInstall = cleanHome.appendingPathComponent("Applications/RouxKit.app")
+            check("install works when no prior version exists",
+                  cleanResult.failures == 0 && fm.fileExists(atPath: cleanInstall.path))
+        } catch {
+            check("install command handles clean and update installs", false, error.localizedDescription)
+        }
+        try? fm.removeItem(at: root)
+    }
+
+    private static func createTestAppBundle(at url: URL, version: String,
+                                            fileManager: FileManager) throws {
+        let contents = url.appendingPathComponent("Contents", isDirectory: true)
+        let executableDir = contents.appendingPathComponent("MacOS", isDirectory: true)
+        try fileManager.createDirectory(at: executableDir, withIntermediateDirectories: true)
+        let plist = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": "ai.venice.rouxkit",
+                "CFBundleExecutable": "RouxKit",
+                "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": version
+            ],
+            format: .xml,
+            options: 0
+        )
+        try plist.write(to: contents.appendingPathComponent("Info.plist"))
+        try Data().write(to: executableDir.appendingPathComponent("RouxKit"))
+    }
+
     private static func accessibility() {
         if AXIsProcessTrusted() { check("accessibility granted", true) }
         else { skip("accessibility", "not granted yet") }
+    }
+}
+
+enum RouxKitUninstaller {
+    private static let bundleID = "ai.venice.rouxkit"
+    private static let robloxBundleID = "com.roblox.client"
+
+    static func locations(bundleURL: URL, homeDirectory: URL) -> [URL]? {
+        guard bundleURL.pathExtension == "app", bundleURL.lastPathComponent == "RouxKit.app" else {
+            return nil
+        }
+        let library = homeDirectory.appendingPathComponent("Library", isDirectory: true)
+        let applicationBundles = [
+            bundleURL,
+            homeDirectory.appendingPathComponent("Applications/RouxKit.app", isDirectory: true),
+            URL(fileURLWithPath: "/Applications/RouxKit.app", isDirectory: true)
+        ]
+        let verifiedBundles = applicationBundles.filter { url in
+            !FileManager.default.fileExists(atPath: url.path) ||
+                Bundle(url: url)?.bundleIdentifier == bundleID
+        }
+        var seenPaths = Set<String>()
+        let uniqueBundles = verifiedBundles.filter {
+            seenPaths.insert($0.standardizedFileURL.path).inserted
+        }
+        return [
+            library.appendingPathComponent("Application Support/RouxKit", isDirectory: true),
+            library.appendingPathComponent("Caches/RouxKit", isDirectory: true),
+            library.appendingPathComponent("Preferences/\(bundleID).plist"),
+            library.appendingPathComponent("Saved Application State/\(bundleID).savedState", isDirectory: true)
+        ] + uniqueBundles
+    }
+
+    static func run() -> (log: String, failures: Int) {
+        guard Bundle.main.bundleIdentifier == bundleID,
+              let paths = locations(
+            bundleURL: Bundle.main.bundleURL,
+            homeDirectory: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        ) else {
+            return ("Uninstall refused: run this command from RouxKit.app.\n", 1)
+        }
+
+        let runningRoblox = NSWorkspace.shared.runningApplications
+            .filter { $0.bundleIdentifier == robloxBundleID }
+        runningRoblox.forEach { _ = $0.terminate() }
+        let deadline = Date().addingTimeInterval(5)
+        while runningRoblox.contains(where: { !$0.isTerminated }) && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+
+        let flags = ClientStore(startPolling: false, persistsFlags: false).restoreManagedFiles()
+        UserDefaults.standard.removePersistentDomain(forName: bundleID)
+        var log = "Removing RouxKit and its local data:\n"
+        var failures = flags.failures.count
+        log += "Restored \(flags.restored) Roblox settings file(s); removed \(flags.removed) RouxKit-created file(s).\n"
+        flags.failures.forEach { log += "Failed to restore Roblox settings: \($0)\n" }
+        for path in paths {
+            guard FileManager.default.fileExists(atPath: path.path) else { continue }
+            do {
+                try remove(path)
+                log += "Removed \(path.path)\n"
+            } catch {
+                failures += 1
+                log += "Failed to remove \(path.path): \(error.localizedDescription)\n"
+            }
+        }
+        if failures > 0 {
+            log += "RouxKit uninstall incomplete. Resolve the errors above and retry.\n"
+            if runningRoblox.contains(where: { !$0.isTerminated }) {
+                log += "Roblox is still open; quit it manually before reopening.\n"
+            }
+        } else if runningRoblox.contains(where: { !$0.isTerminated }) {
+            log += "RouxKit uninstalled. Roblox is still open; quit it manually, then reopen it.\n"
+        } else {
+            log += "RouxKit uninstalled. Please reopen Roblox.\n"
+        }
+        return (log, failures)
+    }
+
+    fileprivate static func remove(_ path: URL) throws {
+        do {
+            try FileManager.default.removeItem(at: path)
+        } catch {
+            let command = "/bin/rm -rf \(shellQuoted(path.path))"
+            let source = "do shell script \(appleScriptQuoted(command)) with administrator privileges"
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", source]
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus != 0 {
+                throw NSError(domain: "RouxKitUninstaller", code: Int(process.terminationStatus),
+                              userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
+            }
+        }
+    }
+
+    private static func shellQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func appleScriptQuoted(_ value: String) -> String {
+        let escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+}
+
+enum RouxKitInstaller {
+    private static let bundleID = "ai.venice.rouxkit"
+
+    static func install(bundleURL: URL = Bundle.main.bundleURL,
+                        homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
+                        applicationsDirectory: URL = URL(fileURLWithPath: "/Applications", isDirectory: true),
+                        fileManager: FileManager = .default) -> (log: String, failures: Int) {
+        guard bundleURL.pathExtension == "app",
+              bundleURL.lastPathComponent == "RouxKit.app",
+              let sourceBundle = Bundle(url: bundleURL),
+              sourceBundle.bundleIdentifier == bundleID,
+              let sourceVersion = sourceBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+            return ("Install refused: run this command from RouxKit.app.\n", 1)
+        }
+
+        let applications = homeDirectory.appendingPathComponent("Applications", isDirectory: true)
+        let destination = applications.appendingPathComponent("RouxKit.app", isDirectory: true)
+        let systemInstall = applicationsDirectory.appendingPathComponent("RouxKit.app", isDirectory: true)
+        var foundOlderInstall = false
+        for candidate in [destination, systemInstall]
+        where candidate.standardizedFileURL != bundleURL.standardizedFileURL &&
+              fileManager.fileExists(atPath: candidate.path) {
+            guard let existingBundle = Bundle(url: candidate),
+                  existingBundle.bundleIdentifier == bundleID else {
+                if candidate.standardizedFileURL == destination.standardizedFileURL {
+                    return ("Install stopped: \(destination.path) is occupied by a different app.\n", 1)
+                }
+                continue
+            }
+            let existingVersion = existingBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            let isOlderOrSame = existingVersion.map {
+                $0.compare(sourceVersion, options: .numeric) != .orderedDescending
+            } ?? true
+            if isOlderOrSame {
+                foundOlderInstall = true
+            }
+            if let existingVersion,
+               existingVersion.compare(sourceVersion, options: .numeric) == .orderedDescending {
+                return ("Install stopped: newer RouxKit \(existingVersion) exists at \(candidate.path).\n", 1)
+            }
+        }
+
+        do {
+            try fileManager.createDirectory(at: applications, withIntermediateDirectories: true)
+            var log = foundOlderInstall
+                ? "Found an older RouxKit version; replacing it.\n"
+                : "No older RouxKit version found; installing a fresh copy.\n"
+            var failures = 0
+            if bundleURL.standardizedFileURL == destination.standardizedFileURL {
+                log += "RouxKit is already installed at \(destination.path).\n"
+            } else {
+                let staging = applications.appendingPathComponent(".RouxKit-installing-\(UUID().uuidString).app")
+                try fileManager.copyItem(at: bundleURL, to: staging)
+                var previousInstall: URL?
+                if fileManager.fileExists(atPath: destination.path) {
+                    let backup = applications.appendingPathComponent(".RouxKit-previous-\(UUID().uuidString).app")
+                    do {
+                        try fileManager.moveItem(at: destination, to: backup)
+                        previousInstall = backup
+                    } catch {
+                        let cleanup = cleanupStaging(staging, fileManager: fileManager)
+                        return ("Could not stage over the existing installation: \(error.localizedDescription)\(cleanup)\n", 1)
+                    }
+                }
+                do {
+                    try fileManager.moveItem(at: staging, to: destination)
+                    log += "Installed RouxKit \(sourceVersion) at \(destination.path).\n"
+                } catch let moveError {
+                    if let previousInstall {
+                        do {
+                            try fileManager.moveItem(at: previousInstall, to: destination)
+                        } catch let restoreError {
+                            return ("Install failed: \(moveError.localizedDescription). Rollback failed: \(restoreError.localizedDescription). Previous app is preserved at \(previousInstall.path).\n", 1)
+                        }
+                    }
+                    let cleanup = cleanupStaging(staging, fileManager: fileManager)
+                    return ("Install failed: \(moveError.localizedDescription).\(cleanup)\n", 1)
+                }
+                if let previousInstall {
+                    do {
+                        try RouxKitUninstaller.remove(previousInstall)
+                        log += "Permanently removed the previous user installation.\n"
+                    } catch {
+                        failures += 1
+                        log += "Could not remove previous installation \(previousInstall.path): \(error.localizedDescription)\n"
+                    }
+                }
+            }
+
+            if systemInstall.standardizedFileURL != destination.standardizedFileURL,
+               fileManager.fileExists(atPath: systemInstall.path),
+               let existingBundle = Bundle(url: systemInstall),
+               existingBundle.bundleIdentifier == bundleID {
+                let existingVersion = existingBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                if existingVersion.map({ $0.compare(sourceVersion, options: .numeric) != .orderedDescending }) ?? true {
+                    do {
+                        try RouxKitUninstaller.remove(systemInstall)
+                        log += "Permanently removed older install at \(systemInstall.path).\n"
+                    } catch {
+                        failures += 1
+                        log += "Could not remove old install \(systemInstall.path): \(error.localizedDescription)\n"
+                    }
+                }
+            }
+            return (log, failures)
+        } catch {
+            return ("Install failed: \(error.localizedDescription)\n", 1)
+        }
+    }
+
+    private static func cleanupStaging(_ path: URL, fileManager: FileManager) -> String {
+        guard fileManager.fileExists(atPath: path.path) else { return "" }
+        do {
+            try fileManager.removeItem(at: path)
+            return ""
+        } catch {
+            return " Staging cleanup failed at \(path.path): \(error.localizedDescription)."
+        }
     }
 }
 
@@ -1016,6 +1446,20 @@ struct RouxKitApp: App {
     @StateObject private var macros = MacroEngine()
 
     init() {
+        if CommandLine.arguments.contains("--help") {
+            print("RouxKit commands:\n  --help       Show available commands\n  --install    Install to ~/Applications\n  --uninstall  Remove RouxKit and restore its Roblox settings\n  --self-test  Run the built-in checks")
+            exit(0)
+        }
+        if CommandLine.arguments.contains("--install") {
+            let result = RouxKitInstaller.install()
+            print(result.log)
+            exit(result.failures == 0 ? 0 : 1)
+        }
+        if CommandLine.arguments.contains("--uninstall") {
+            let result = RouxKitUninstaller.run()
+            print(result.log)
+            exit(result.failures == 0 ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--self-test") {
             let result = SelfTest.run()
             print(result.log)
@@ -1039,7 +1483,7 @@ struct RouxKitApp: App {
 // MARK: - UI
 
 enum Tab: String, CaseIterable, Identifiable {
-    case client = "Client", macros = "Macros", executor = "Executor", profiles = "Profiles", setup = "Setup"
+    case client = "Client", macros = "Macros", executor = "Executor", profiles = "Profiles", setup = "Setup", cmds = "Cmds"
     var id: String { rawValue }
     var icon: String {
         switch self {
@@ -1048,6 +1492,7 @@ enum Tab: String, CaseIterable, Identifiable {
         case .executor: return "chevron.left.forwardslash.chevron.right"
         case .profiles: return "square.stack.3d.up"
         case .setup: return "gearshape"
+        case .cmds: return "terminal"
         }
     }
 }
@@ -1061,10 +1506,12 @@ struct ContentView: View {
         NavigationSplitView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(LinearGradient(colors: [T.accent, T.accent.opacity(0.5)],
-                                             startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 20, height: 20)
+                    Image("RouxKitLogo")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 24, height: 24)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                        .accessibilityLabel("RouxKit")
                     Text("RouxKit").font(.system(size: 13, weight: .semibold)).foregroundStyle(T.text)
                     Spacer()
                 }
@@ -1103,6 +1550,7 @@ struct ContentView: View {
                     case .executor: ExecutorPane()
                     case .profiles: ProfilePane()
                     case .setup: SetupPane()
+                    case .cmds: CmdsPane()
                     }
                 }
                 .padding(20)
@@ -1216,9 +1664,9 @@ struct MacroPane: View {
 
         Card {
             HStack(spacing: 8) {
-                Button(macros.isRecording ? "Stop (F6)" : "Record (F6)") { macros.toggleRecording() }
+                Button(macros.isRecording ? "Stop (⌃⌥F6)" : "Record (⌃⌥F6)") { macros.toggleRecording() }
                     .buttonStyle(PrimaryButtonStyle())
-                Button("Play last (F7)") { macros.playLatest() }.buttonStyle(GhostButtonStyle())
+                Button("Play last (⌃⌥F7)") { macros.playLatest() }.buttonStyle(GhostButtonStyle())
                 Button("Stop") { macros.stopPlayback() }.buttonStyle(GhostButtonStyle())
                 Spacer()
                 if macros.isRecording { Pill(text: "\(macros.recordedCount) events", color: T.green) }
@@ -1313,13 +1761,23 @@ struct MacroPane: View {
                 Text("Auto-clicker").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(T.text)
                 Spacer()
                 Pill(text: macros.autoClicking ? "On" : "Off", color: macros.autoClicking ? T.green : T.dim)
-                Button(macros.autoClicking ? "Stop (F8)" : "Start (F8)") { macros.toggleAutoClick() }
+                Button(macros.autoClicking ? "Stop (⌃⌥F8)" : "Start (⌃⌥F8)") { macros.toggleAutoClick() }
                     .buttonStyle(GhostButtonStyle())
             }
             HStack {
-                Text("\(Int(macros.cps)) clicks/sec").font(.system(size: 11.5)).foregroundStyle(T.dim)
-                Slider(value: $macros.cps, in: 1...40, step: 1).tint(T.accent)
+                TextField("CPS", value: Binding(
+                    get: { Int(macros.cps) },
+                    set: { macros.cps = Double(min(max($0, 1), 20_000)) }
+                ), format: .number)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 82)
+                    .accessibilityLabel("Clicks per second")
+                Text("\(Int(macros.cps).formatted()) clicks/sec")
+                    .font(.system(size: 11.5)).foregroundStyle(T.dim)
+                Slider(value: $macros.cps, in: 1...20_000, step: 1).tint(T.accent)
             }
+            Text("20,000 is a requested maximum; actual speed depends on macOS and hardware.")
+                .font(.system(size: 10)).foregroundStyle(T.dim)
             Toggle("Follow cursor (off = pin to click point)", isOn: $macros.clickAtCursor)
                 .font(.system(size: 11.5)).foregroundStyle(T.dim).toggleStyle(.switch).tint(T.accent)
         }
@@ -1580,5 +2038,95 @@ struct SetupPane: View {
             Text("FPS above 60 also depends on Roblox's own Settings → Graphics slider. FastFlags are allowlist-filtered since Sept 2025, so unrecognised keys are silently ignored rather than harmful.")
                 .font(.system(size: 11)).foregroundStyle(T.dim)
         }
+    }
+}
+
+struct CmdsPane: View {
+    @State private var status = ""
+    @State private var testLog = ""
+    @State private var showUninstallConfirmation = false
+    @State private var showResult = false
+    @State private var uninstallFinished = false
+
+    private let commands = [
+        ("--help", "Print the available commands."),
+        ("--install", "Install to ~/Applications and permanently remove older installed copies."),
+        ("--uninstall", "Close Roblox, restore RouxKit-managed settings, and remove RouxKit."),
+        ("--self-test", "Run the built-in checks.")
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Cmds").font(.system(size: 17, weight: .semibold)).foregroundStyle(T.text)
+            Text("Install, remove, and verify RouxKit.").font(.system(size: 11.5)).foregroundStyle(T.dim)
+        }
+        .padding(.bottom, 4)
+
+        Card {
+            SectionLabel("Available commands")
+            ForEach(Array(commands.enumerated()), id: \.offset) { _, item in
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.0).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(T.text)
+                        Text(item.1).font(.system(size: 10.5)).foregroundStyle(T.dim)
+                    }
+                    Spacer()
+                    Button("Copy") { copy(command: item.0) }.buttonStyle(GhostButtonStyle())
+                }
+                Divider().overlay(T.stroke)
+            }
+        }
+
+        Card {
+            SectionLabel("Actions")
+            HStack(spacing: 8) {
+                Button("Install to ~/Applications") {
+                    let result = RouxKitInstaller.install()
+                    status = result.log
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                Button("Run self-test") { testLog = SelfTest.run().log }
+                    .buttonStyle(GhostButtonStyle())
+                Button("Uninstall RouxKit…") { showUninstallConfirmation = true }
+                    .buttonStyle(GhostButtonStyle())
+            }
+            if !status.isEmpty {
+                Text(status).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(T.dim)
+                    .textSelection(.enabled)
+            }
+            if !testLog.isEmpty {
+                Text(testLog).font(.system(size: 10, design: .monospaced)).foregroundStyle(T.dim)
+                    .textSelection(.enabled)
+            }
+        }
+        .confirmationDialog("Uninstall RouxKit?", isPresented: $showUninstallConfirmation,
+                            titleVisibility: .visible) {
+            Button("Uninstall RouxKit", role: .destructive) {
+                let result = RouxKitUninstaller.run()
+                status = result.log
+                uninstallFinished = result.failures == 0
+                showResult = true
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("RouxKit and its local data will be removed. RouxKit-managed Roblox settings will be restored.")
+        }
+        .alert("Uninstall result", isPresented: $showResult) {
+            if uninstallFinished {
+                Button("Quit") { NSApp.terminate(nil) }
+            } else {
+                Button("OK", role: .cancel) {}
+            }
+        } message: {
+            Text(status)
+        }
+    }
+
+    private func copy(command: String) {
+        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/RouxKit").path
+        let quoted = "'\(executable.replacingOccurrences(of: "'", with: "'\\''"))' \(command)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(quoted, forType: .string)
+        status = "Copied \(command) command to clipboard."
     }
 }
