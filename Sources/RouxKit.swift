@@ -667,7 +667,7 @@ final class MacroEngine: ObservableObject {
 
     static func clickIntervalNanoseconds(for requestedCPS: Double) -> Int {
         let boundedCPS = requestedCPS.isFinite
-            ? min(max(requestedCPS, 1), maximumAutoClickCPS)
+            ? min(max(requestedCPS, 1), Double(maximumAutoClickCPS))
             : 1
         return 1_000_000_000 / Int(boundedCPS.rounded())
     }
