@@ -1,23 +1,22 @@
 --[[
-	Roux Kit  v1.2  (single file, permission-safe)
-	Layout modelled on Opiumware Silicon: Editor / Hub / Tools / Settings.
+	Roux Kit  v1.3  (macOS build, single file, permission-safe)
+	Native macOS window chrome: traffic lights, vibrancy sidebar, hairline separators.
 	Portrait = real official White House photograph of Barack Obama, 44th President.
 
-	EXECUTOR TAB: sandboxed run env, live console, api check, resize grip.
 	ASSET RESOLUTION ORDER (first hit wins):
 	  1. local file  RouxKit/obama.png
 	  2. repo raw    CFG.RepoAsset
 	  3. wikimedia   CFG.ObamaURLs
 	  4. decal ids   CFG.ObamaAssets
 
+	Traffic lights: red closes, yellow hides, green zooms.
 	Toggle = RightShift. Ctrl+Enter runs the editor.
 ]]
 
 local CFG = {
 	Title   = "Roux Kit",
-	Version = "v1.2",
+	Version = "v1.3",
 	Keybind = Enum.KeyCode.RightShift,
-	Accent  = Color3.fromRGB(152, 112, 255),
 	Root    = "RouxKit",
 	LocalAsset = "RouxKit/obama.png",
 	RepoAsset = "https://raw.githubusercontent.com/USER/REPO/main/assets/obama.png",
@@ -108,8 +107,14 @@ local function corner(parent, r)
 	make("UICorner", { CornerRadius = UDim.new(0, r or 6) }, parent)
 end
 
-local function stroke(parent, color, thick)
-	make("UIStroke", { Color = color or Color3.fromRGB(52, 52, 64), Thickness = thick or 1, Transparency = 0.35 }, parent)
+local function hairline(parent, y)
+	return make("Frame", {
+		Size = UDim2.new(1, 0, 0, 1),
+		Position = UDim2.new(0, 0, 0, y),
+		BackgroundColor3 = Color3.fromRGB(58, 58, 62),
+		BorderSizePixel = 0,
+		ZIndex = 4,
+	}, parent)
 end
 
 local Conns = {}
@@ -131,23 +136,28 @@ if not pcall(function() gui.Parent = parent end) or not gui.Parent then
 end
 
 --=========================================================
---  THEME
+--  macOS PALETTE
 --=========================================================
 local C = {
-	bg     = Color3.fromRGB(20, 20, 26),
-	panel  = Color3.fromRGB(26, 26, 34),
-	raised = Color3.fromRGB(33, 33, 43),
-	line   = Color3.fromRGB(48, 48, 62),
-	text   = Color3.fromRGB(236, 236, 244),
-	dim    = Color3.fromRGB(140, 140, 160),
-	accent = CFG.Accent,
-	good   = Color3.fromRGB(112, 214, 148),
-	bad    = Color3.fromRGB(238, 108, 116),
-	warn   = Color3.fromRGB(226, 190, 112),
+	bg     = Color3.fromRGB(30, 30, 32),
+	chrome = Color3.fromRGB(38, 38, 41),
+	panel  = Color3.fromRGB(38, 38, 41),
+	field  = Color3.fromRGB(24, 24, 26),
+	raised = Color3.fromRGB(52, 52, 57),
+	line   = Color3.fromRGB(58, 58, 62),
+	text   = Color3.fromRGB(245, 245, 247),
+	dim    = Color3.fromRGB(154, 154, 160),
+	accent = Color3.fromRGB(10, 132, 255),
+	good   = Color3.fromRGB(48, 209, 88),
+	bad    = Color3.fromRGB(255, 69, 58),
+	warn   = Color3.fromRGB(255, 214, 10),
+	close  = Color3.fromRGB(255, 95, 87),
+	min    = Color3.fromRGB(254, 188, 46),
+	zoom   = Color3.fromRGB(40, 200, 64),
 }
 
 --=========================================================
---  PORTRAIT LOADER
+--  PORTRAIT
 --=========================================================
 local resolvedAsset
 local portraitFrames = {}
@@ -210,7 +220,7 @@ local function applyPortrait()
 	end
 end
 
-local function buildPortrait(holder, size, position, parentFrame)
+local function buildPortrait(holder, size, position, parentFrame, radius)
 	local frame = make("Frame", {
 		Size = UDim2.fromOffset(size, size),
 		Position = position,
@@ -219,15 +229,14 @@ local function buildPortrait(holder, size, position, parentFrame)
 		ClipsDescendants = true,
 		ZIndex = 5,
 	}, parentFrame)
-	corner(frame, math.floor(size / 4))
-	stroke(frame, C.accent, 1)
+	corner(frame, radius or math.floor(size / 3))
 
 	make("TextLabel", {
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
 		Text = "44",
 		Font = Enum.Font.GothamBold,
-		TextSize = math.floor(size / 2.6),
+		TextSize = math.floor(size / 2.8),
 		TextColor3 = C.dim,
 		ZIndex = 5,
 	}, frame)
@@ -250,70 +259,110 @@ end
 --=========================================================
 local win = make("Frame", {
 	Name = "Window",
-	Size = UDim2.fromOffset(660, 480),
-	Position = UDim2.new(0.5, -330, 0.5, -240),
+	Size = UDim2.fromOffset(700, 500),
+	Position = UDim2.new(0.5, -350, 0.5, -250),
 	BackgroundColor3 = C.bg,
 	BorderSizePixel = 0,
 	ClipsDescendants = true,
 	Active = true,
 }, gui)
-corner(win, 10)
-stroke(win, C.line)
+corner(win, 12)
+make("UIStroke", { Color = Color3.fromRGB(70, 70, 76), Thickness = 1, Transparency = 0.25 }, win)
 
 --=========================================================
 --  TITLE BAR
 --=========================================================
 local bar = make("Frame", {
 	Name = "Bar",
-	Size = UDim2.new(1, 0, 0, 48),
-	BackgroundColor3 = C.panel,
+	Size = UDim2.new(1, 0, 0, 52),
+	BackgroundColor3 = C.chrome,
 	BorderSizePixel = 0,
 	ZIndex = 3,
 }, win)
+hairline(bar, 51)
 
-make("Frame", {
-	Size = UDim2.new(1, 0, 0, 1),
-	Position = UDim2.new(0, 0, 1, -1),
-	BackgroundColor3 = C.line,
-	BorderSizePixel = 0,
-	ZIndex = 4,
+local lightRow = make("Frame", {
+	Size = UDim2.fromOffset(70, 14),
+	Position = UDim2.fromOffset(14, 19),
+	BackgroundTransparency = 1,
+	ZIndex = 6,
 }, bar)
 
-local strokes = {}
-buildPortrait(strokes, 34, UDim2.fromOffset(10, 7), bar)
+local lights = {}
+local lightSpecs = {
+	{ C.close, "✕", -34, function() end },
+	{ C.min, "—", 0, function() end },
+	{ C.zoom, "⤢", 34, function() end },
+}
 
-make("TextLabel", {
-	Position = UDim2.fromOffset(52, 8),
-	Size = UDim2.new(0, 220, 0, 18),
+for index, spec in ipairs(lightSpecs) do
+	local dot = make("TextButton", {
+		Size = UDim2.fromOffset(13, 13),
+		Position = UDim2.fromOffset((index - 1) * 20, 0),
+		BackgroundColor3 = spec[1],
+		Text = "",
+		Font = Enum.Font.GothamBold,
+		TextSize = 8,
+		TextColor3 = Color3.fromRGB(40, 40, 40),
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+		ZIndex = 6,
+	}, lightRow)
+	corner(dot, 7)
+	lights[index] = dot
+
+	dot.MouseEnter:Connect(function() dot.Text = spec[2] end)
+	dot.MouseLeave:Connect(function() dot.Text = "" end)
+end
+
+-- centered title stack
+local titleStack = make("Frame", {
+	Size = UDim2.fromOffset(220, 40),
+	Position = UDim2.new(0.5, 0, 0, 7),
+	AnchorPoint = Vector2.new(0.5, 0),
+	BackgroundTransparency = 1,
+	ZIndex = 6,
+}, bar)
+
+local titleRow = make("Frame", {
+	Size = UDim2.fromScale(1, 20),
+	BackgroundTransparency = 1,
+	ZIndex = 6,
+}, titleStack)
+
+local portraitImg = buildPortrait({}, 18, UDim2.fromOffset(52, 1), titleRow, 5)
+
+local titleLabel = make("TextLabel", {
+	Size = UDim2.new(1, -80, 0, 20),
+	Position = UDim2.fromOffset(74, 0),
 	BackgroundTransparency = 1,
 	Text = CFG.Title,
 	Font = Enum.Font.GothamBold,
-	TextSize = 15,
+	TextSize = 13,
 	TextColor3 = C.text,
 	TextXAlignment = Enum.TextXAlignment.Left,
-	ZIndex = 5,
-}, bar)
+	ZIndex = 6,
+}, titleRow)
 
 local tag = make("TextLabel", {
-	Position = UDim2.fromOffset(52, 26),
-	Size = UDim2.new(0, 300, 0, 13),
+	Size = UDim2.fromScale(1, 13),
+	Position = UDim2.fromOffset(0, 21),
 	BackgroundTransparency = 1,
-	Text = CFG.Version .. "  ·  detecting executor…",
-	Font = Enum.Font.Code,
+	Text = CFG.Version .. "  ·  macOS  ·  detecting…",
+	Font = Enum.Font.Gotham,
 	TextSize = 10,
 	TextColor3 = C.dim,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	ZIndex = 5,
-}, bar)
+	ZIndex = 6,
+}, titleStack)
 
 local function refreshTag()
 	local identify = global("identifyexecutor")
-	local name, ver = "Unknown", ""
+	local name = "Unknown"
 	if identify then
-		local ok, a, b = pcall(identify)
-		if ok then name, ver = tostring(a), tostring(b or "") end
+		local ok, a = pcall(identify)
+		if ok then name = tostring(a) end
 	end
-	tag.Text = string.format("%s  ·  %s %s  ·  fs:%s", CFG.Version, name, ver, FS.ok and "on" or "off")
+	tag.Text = string.format("%s  ·  macOS  ·  %s  ·  fs:%s", CFG.Version, name, FS.ok and "on" or "off")
 end
 task.spawn(refreshTag)
 
@@ -321,8 +370,8 @@ task.spawn(refreshTag)
 --  NOTIFICATIONS
 --=========================================================
 local toastHolder = make("Frame", {
-	Size = UDim2.new(0, 250, 1, -20),
-	Position = UDim2.new(1, 12, 0, 10),
+	Size = UDim2.new(0, 260, 1, -20),
+	Position = UDim2.new(1, 14, 0, 12),
 	BackgroundTransparency = 1,
 	ZIndex = 50,
 }, gui)
@@ -330,16 +379,16 @@ local toastHolder = make("Frame", {
 local function notify(text, good)
 	local card = make("Frame", {
 		Size = UDim2.new(1, 0, 0, 34),
-		BackgroundColor3 = C.raised,
+		BackgroundColor3 = Color3.fromRGB(48, 48, 52),
 		BorderSizePixel = 0,
 		ZIndex = 50,
 	}, toastHolder)
-	corner(card, 6)
-	stroke(card, good and C.good or C.bad)
+	corner(card, 8)
+	make("UIStroke", { Color = good and C.good or C.bad, Thickness = 1, Transparency = 0.4 }, card)
 
 	make("TextLabel", {
-		Size = UDim2.new(1, -14, 1, 0),
-		Position = UDim2.fromOffset(8, 0),
+		Size = UDim2.new(1, -16, 1, 0),
+		Position = UDim2.fromOffset(10, 0),
 		BackgroundTransparency = 1,
 		Text = tostring(text),
 		Font = Enum.Font.Gotham,
@@ -357,16 +406,15 @@ local function notify(text, good)
 end
 
 --=========================================================
---  SIDEBAR / PAGES
+--  SIDEBAR
 --=========================================================
 local side = make("Frame", {
-	Size = UDim2.new(0, 122, 1, -48),
-	Position = UDim2.fromOffset(0, 48),
-	BackgroundColor3 = C.panel,
+	Size = UDim2.new(0, 158, 1, -52),
+	Position = UDim2.fromOffset(0, 52),
+	BackgroundColor3 = Color3.fromRGB(33, 33, 35),
 	BorderSizePixel = 0,
 	ZIndex = 2,
 }, win)
-
 make("Frame", {
 	Size = UDim2.new(0, 1, 1, 0),
 	Position = UDim2.new(1, -1, 0, 0),
@@ -375,8 +423,8 @@ make("Frame", {
 }, side)
 
 local content = make("Frame", {
-	Size = UDim2.new(1, -122, 1, -48),
-	Position = UDim2.fromOffset(122, 48),
+	Size = UDim2.new(1, -158, 1, -52),
+	Position = UDim2.fromOffset(158, 52),
 	BackgroundTransparency = 1,
 	ZIndex = 2,
 }, win)
@@ -389,8 +437,9 @@ local function showPage(id)
 		page.Visible = (key == id)
 		local btn = sideButtons[key]
 		if btn then
-			btn.BackgroundColor3 = (key == id) and C.raised or C.panel
-			btn.TextLabel.TextColor3 = (key == id) and C.text or C.dim
+			btn.BackgroundColor3 = (key == id) and C.accent or Color3.fromRGB(33, 33, 35)
+			btn.TextLabel.TextColor3 = (key == id) and Color3.new(1, 1, 1) or C.text
+			btn.Glyph.TextColor3 = btn.TextLabel.TextColor3
 		end
 	end
 	activePage = id
@@ -406,36 +455,37 @@ local function addPage(id, label, glyph)
 	pages[id] = page
 
 	local btn = make("TextButton", {
-		Size = UDim2.new(1, -16, 0, 30),
-		Position = UDim2.fromOffset(8, 8 + (#sideButtons * 34)),
-		BackgroundColor3 = C.panel,
+		Size = UDim2.new(1, -20, 0, 28),
+		Position = UDim2.fromOffset(10, 10 + (#sideButtons * 31)),
+		BackgroundColor3 = Color3.fromRGB(33, 33, 35),
 		Text = "",
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
 	}, side)
-	corner(btn, 6)
+	corner(btn, 7)
 
 	local text = make("TextLabel", {
-		Size = UDim2.new(1, -30, 1, 0),
-		Position = UDim2.fromOffset(26, 0),
+		Size = UDim2.new(1, -34, 1, 0),
+		Position = UDim2.fromOffset(30, 0),
 		BackgroundTransparency = 1,
 		Text = label,
 		Font = Enum.Font.Gotham,
 		TextSize = 12,
-		TextColor3 = C.dim,
+		TextColor3 = C.text,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, btn)
 	btn.TextLabel = text
 
-	make("TextLabel", {
-		Size = UDim2.fromOffset(20, 20),
-		Position = UDim2.fromOffset(6, 5),
+	local glyphLabel = make("TextLabel", {
+		Size = UDim2.fromOffset(22, 22),
+		Position = UDim2.fromOffset(7, 3),
 		BackgroundTransparency = 1,
 		Text = glyph,
 		Font = Enum.Font.GothamBold,
-		TextSize = 13,
-		TextColor3 = C.dim,
+		TextSize = 12,
+		TextColor3 = C.text,
 	}, btn)
+	btn.Glyph = glyphLabel
 
 	btn.MouseButton1Click:Connect(function() showPage(id) end)
 	return page, btn
@@ -443,18 +493,17 @@ end
 
 local function smallButton(parentFrame, x, label, color, w)
 	local b = make("TextButton", {
-		Size = UDim2.fromOffset(w or 74, 30),
+		Size = UDim2.fromOffset(w or 74, 28),
 		Position = UDim2.fromOffset(x, 0),
 		BackgroundColor3 = color or C.raised,
 		Text = label,
-		Font = Enum.Font.GothamBold,
+		Font = Enum.Font.GothamMedium,
 		TextSize = 11,
 		TextColor3 = C.text,
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
 	}, parentFrame)
-	corner(b, 6)
-	stroke(b, C.line)
+	corner(b, 7)
 	return b
 end
 
@@ -463,73 +512,39 @@ end
 --=========================================================
 local editorPage = addPage("Editor", "Editor", "›_")
 
-local header = make("Frame", {
-	Size = UDim2.new(1, -20, 0, 48),
-	Position = UDim2.fromOffset(10, 8),
-	BackgroundColor3 = C.panel,
-	BorderSizePixel = 0,
-}, editorPage)
-corner(header, 8)
-stroke(header, C.line)
-
-buildPortrait(strokes, 36, UDim2.fromOffset(6, 6), header)
-
-make("TextLabel", {
-	Size = UDim2.new(1, -60, 0, 17),
-	Position = UDim2.fromOffset(50, 8),
-	BackgroundTransparency = 1,
-	Text = "Barack Obama  ·  44th President",
-	Font = Enum.Font.GothamBold,
-	TextSize = 12,
-	TextColor3 = C.text,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, header)
-
-make("TextLabel", {
-	Size = UDim2.new(1, -60, 0, 14),
-	Position = UDim2.fromOffset(50, 25),
-	BackgroundTransparency = 1,
-	Text = "Roux Kit  ·  yes we can execute",
-	Font = Enum.Font.Code,
-	TextSize = 10,
-	TextColor3 = C.dim,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, header)
-
 local toolbar = make("Frame", {
-	Size = UDim2.new(1, -20, 0, 30),
-	Position = UDim2.fromOffset(10, 62),
+	Size = UDim2.new(1, -28, 0, 28),
+	Position = UDim2.fromOffset(14, 12),
 	BackgroundTransparency = 1,
 }, editorPage)
 
 local editorBox = make("ScrollingFrame", {
-	Size = UDim2.new(1, -20, 1, -272),
-	Position = UDim2.fromOffset(10, 98),
-	BackgroundColor3 = C.panel,
+	Size = UDim2.new(1, -28, 1, -186),
+	Position = UDim2.fromOffset(14, 48),
+	BackgroundColor3 = C.field,
 	BorderSizePixel = 0,
 	CanvasSize = UDim2.new(0, 0, 0, 0),
-	ScrollBarThickness = 4,
+	ScrollBarThickness = 6,
 	ScrollBarImageColor3 = C.line,
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
 }, editorPage)
-corner(editorBox, 6)
-stroke(editorBox, C.line)
+corner(editorBox, 8)
 
 local lineNums = make("TextLabel", {
 	Size = UDim2.new(0, 30, 0, 0),
-	Position = UDim2.fromOffset(0, 6),
+	Position = UDim2.fromOffset(0, 8),
 	BackgroundTransparency = 1,
 	Text = "1",
 	Font = Enum.Font.Code,
 	TextSize = 12,
-	TextColor3 = Color3.fromRGB(92, 92, 112),
+	TextColor3 = Color3.fromRGB(96, 96, 102),
 	TextXAlignment = Enum.TextXAlignment.Right,
 	TextYAlignment = Enum.TextYAlignment.Top,
 }, editorBox)
 
 local editor = make("TextBox", {
-	Size = UDim2.new(1, -40, 0, 0),
-	Position = UDim2.fromOffset(36, 6),
+	Size = UDim2.new(1, -44, 0, 0),
+	Position = UDim2.fromOffset(38, 8),
 	BackgroundTransparency = 1,
 	Text = "-- Roux Kit\nprint(\"hello from the 44th\")\n",
 	PlaceholderText = "-- paste a script here",
@@ -549,8 +564,8 @@ local function refreshLines()
 	local nums = {}
 	for i = 1, count + 1 do nums[i] = i end
 	lineNums.Text = table.concat(nums, "\n")
-	editor.Size = UDim2.new(1, -40, 0, editor.TextBounds.Y + 12)
-	lineNums.Size = UDim2.new(0, 30, 0, editor.TextBounds.Y + 12)
+	editor.Size = UDim2.new(1, -44, 0, editor.TextBounds.Y + 14)
+	lineNums.Size = UDim2.new(0, 30, 0, editor.TextBounds.Y + 14)
 end
 track(editor:GetPropertyChangedSignal("Text"):Connect(refreshLines))
 track(editor:GetPropertyChangedSignal("TextBounds"):Connect(refreshLines))
@@ -560,18 +575,17 @@ task.defer(refreshLines)
 --  CONSOLE
 --=========================================================
 local consoleBox = make("ScrollingFrame", {
-	Size = UDim2.new(1, -20, 1, -300),
-	Position = UDim2.fromOffset(10, 264),
-	BackgroundColor3 = C.bg,
+	Size = UDim2.new(1, -28, 1, -216),
+	Position = UDim2.fromOffset(14, 208),
+	BackgroundColor3 = C.field,
 	BorderSizePixel = 0,
 	CanvasSize = UDim2.new(0, 0, 0, 0),
-	ScrollBarThickness = 4,
+	ScrollBarThickness = 6,
 	ScrollBarImageColor3 = C.line,
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
 	Visible = false,
 }, editorPage)
-corner(consoleBox, 6)
-stroke(consoleBox, C.line)
+corner(consoleBox, 8)
 
 local consoleInner = make("Frame", {
 	Size = UDim2.new(1, 0, 0, 0),
@@ -590,8 +604,8 @@ local function log(level, ...)
 
 	local colors = { print = C.text, warn = C.warn, error = C.bad, info = C.accent }
 	local row = make("TextLabel", {
-		Size = UDim2.new(1, -8, 0, 0),
-		Position = UDim2.fromOffset(6, 0),
+		Size = UDim2.new(1, -12, 0, 0),
+		Position = UDim2.fromOffset(8, 0),
 		BackgroundTransparency = 1,
 		Text = string.format("[%s] %s", os.date("%H:%M:%S"), message),
 		Font = Enum.Font.Code,
@@ -676,10 +690,10 @@ local function execute(code, quiet)
 	return true
 end
 
-local runBtn = smallButton(toolbar, 0, "Execute", C.accent, 82)
-local clearBtn = smallButton(toolbar, 88, "Clear")
-local saveBtn = smallButton(toolbar, 166, "Save")
-local consoleBtn = smallButton(toolbar, 244, "Console")
+local runBtn = smallButton(toolbar, 0, "Execute", C.accent, 84)
+local clearBtn = smallButton(toolbar, 90, "Clear")
+local saveBtn = smallButton(toolbar, 168, "Save")
+local consoleBtn = smallButton(toolbar, 246, "Console")
 local apiBtn = smallButton(toolbar, 324, "API Check")
 
 runBtn.MouseButton1Click:Connect(function() execute(editor.Text) end)
@@ -696,7 +710,7 @@ local consoleOpen = false
 local function setConsole(open)
 	consoleOpen = open
 	consoleBox.Visible = open
-	editorBox.Size = open and UDim2.new(1, -20, 1, -272) or UDim2.new(1, -20, 1, -142)
+	editorBox.Size = open and UDim2.new(1, -28, 1, -216) or UDim2.new(1, -28, 1, -186)
 	consoleBtn.BackgroundColor3 = open and C.accent or C.raised
 end
 consoleBtn.MouseButton1Click:Connect(function() setConsole(not consoleOpen) end)
@@ -732,16 +746,26 @@ apiBtn.MouseButton1Click:Connect(function()
 	notify(string.format("%d/%d functions", have, #probes), have == #probes)
 end)
 
-local status = make("TextLabel", {
-	Size = UDim2.new(1, -20, 0, 16),
-	Position = UDim2.new(0, 10, 1, -20),
+local statusBar = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 22),
+	Position = UDim2.new(0, 0, 1, -22),
+	BackgroundColor3 = C.chrome,
+	BorderSizePixel = 0,
+	ZIndex = 3,
+}, editorPage)
+hairline(statusBar, 0)
+
+make("TextLabel", {
+	Size = UDim2.new(1, -24, 1, 0),
+	Position = UDim2.fromOffset(14, 0),
 	BackgroundTransparency = 1,
 	Text = "Ctrl+Enter to execute  ·  RightShift to hide",
-	Font = Enum.Font.Code,
+	Font = Enum.Font.Gotham,
 	TextSize = 10,
 	TextColor3 = C.dim,
 	TextXAlignment = Enum.TextXAlignment.Left,
-}, editorPage)
+	ZIndex = 4,
+}, statusBar)
 
 --=========================================================
 --  PAGE: HUB
@@ -749,19 +773,19 @@ local status = make("TextLabel", {
 local hubPage = addPage("Hub", "Script Hub", "★")
 
 local hubList = make("ScrollingFrame", {
-	Size = UDim2.new(1, -20, 1, -52),
-	Position = UDim2.fromOffset(10, 8),
+	Size = UDim2.new(1, -28, 1, -66),
+	Position = UDim2.fromOffset(14, 12),
 	BackgroundTransparency = 1,
 	CanvasSize = UDim2.new(0, 0, 0, 0),
-	ScrollBarThickness = 4,
+	ScrollBarThickness = 6,
 	ScrollBarImageColor3 = C.line,
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
 }, hubPage)
 
 local urlBox = make("TextBox", {
-	Size = UDim2.new(1, -96, 0, 28),
-	Position = UDim2.new(0, 10, 1, -36),
-	BackgroundColor3 = C.panel,
+	Size = UDim2.new(1, -104, 0, 28),
+	Position = UDim2.new(0, 14, 1, -42),
+	BackgroundColor3 = C.field,
 	BorderSizePixel = 0,
 	Text = "",
 	PlaceholderText = "custom raw url",
@@ -772,22 +796,20 @@ local urlBox = make("TextBox", {
 	TextXAlignment = Enum.TextXAlignment.Left,
 	ClearTextOnFocus = false,
 }, hubPage)
-corner(urlBox, 6)
-stroke(urlBox, C.line)
+corner(urlBox, 7)
 
 local urlRun = make("TextButton", {
-	Size = UDim2.fromOffset(76, 28),
-	Position = UDim2.new(1, -86, 1, -36),
-	BackgroundColor3 = C.raised,
+	Size = UDim2.fromOffset(80, 28),
+	Position = UDim2.new(1, -94, 1, -42),
+	BackgroundColor3 = C.accent,
 	Text = "Run URL",
-	Font = Enum.Font.GothamBold,
+	Font = Enum.Font.GothamMedium,
 	TextSize = 11,
 	TextColor3 = C.text,
 	AutoButtonColor = false,
 	BorderSizePixel = 0,
 }, hubPage)
-corner(urlRun, 6)
-stroke(urlRun, C.line)
+corner(urlRun, 7)
 
 urlRun.MouseButton1Click:Connect(function()
 	local url = urlBox.Text
@@ -808,17 +830,16 @@ local hubScripts = {
 
 for index, entry in ipairs(hubScripts) do
 	local card = make("Frame", {
-		Size = UDim2.new(1, 0, 0, 46),
-		Position = UDim2.fromOffset(0, (index - 1) * 52),
+		Size = UDim2.new(1, 0, 0, 50),
+		Position = UDim2.fromOffset(0, (index - 1) * 56),
 		BackgroundColor3 = C.panel,
 		BorderSizePixel = 0,
 	}, hubList)
-	corner(card, 6)
-	stroke(card, C.line)
+	corner(card, 8)
 
 	make("TextLabel", {
-		Size = UDim2.new(1, -160, 0, 16),
-		Position = UDim2.fromOffset(10, 8),
+		Size = UDim2.new(1, -170, 0, 16),
+		Position = UDim2.fromOffset(12, 9),
 		BackgroundTransparency = 1,
 		Text = entry[1],
 		Font = Enum.Font.GothamBold,
@@ -828,8 +849,8 @@ for index, entry in ipairs(hubScripts) do
 	}, card)
 
 	make("TextLabel", {
-		Size = UDim2.new(1, -160, 0, 14),
-		Position = UDim2.fromOffset(10, 24),
+		Size = UDim2.new(1, -170, 0, 14),
+		Position = UDim2.fromOffset(12, 26),
 		BackgroundTransparency = 1,
 		Text = entry[2],
 		Font = Enum.Font.Gotham,
@@ -838,8 +859,8 @@ for index, entry in ipairs(hubScripts) do
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, card)
 
-	local loadBtn = smallButton(card, 0, "Load", nil, 60)
-	loadBtn.Position = UDim2.new(1, -134, 0, 8)
+	local loadBtn = smallButton(card, 0, "Load", C.raised, 62)
+	loadBtn.Position = UDim2.new(1, -142, 0, 11)
 	loadBtn.MouseButton1Click:Connect(function()
 		task.spawn(function()
 			local src = httpGet(entry[3])
@@ -850,8 +871,8 @@ for index, entry in ipairs(hubScripts) do
 		end)
 	end)
 
-	local runScript = smallButton(card, 0, "Run", C.accent, 60)
-	runScript.Position = UDim2.new(1, -68, 0, 8)
+	local runScript = smallButton(card, 0, "Run", C.accent, 62)
+	runScript.Position = UDim2.new(1, -74, 0, 11)
 	runScript.MouseButton1Click:Connect(function()
 		task.spawn(function()
 			local src = httpGet(entry[3])
@@ -867,11 +888,11 @@ end
 local toolsPage = addPage("Tools", "Tools", "≡")
 
 local toolsList = make("ScrollingFrame", {
-	Size = UDim2.new(1, -20, 1, -58),
-	Position = UDim2.fromOffset(10, 8),
+	Size = UDim2.new(1, -28, 1, -66),
+	Position = UDim2.fromOffset(14, 12),
 	BackgroundTransparency = 1,
 	CanvasSize = UDim2.new(0, 0, 0, 0),
-	ScrollBarThickness = 4,
+	ScrollBarThickness = 6,
 	ScrollBarImageColor3 = C.line,
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
 }, toolsPage)
@@ -909,17 +930,16 @@ local function refreshFiles()
 	for index, path in ipairs(files) do
 		local name = path:match("[^/\\]+$") or path
 		local row = make("Frame", {
-			Size = UDim2.new(1, 0, 0, 34),
-			Position = UDim2.fromOffset(0, (index - 1) * 40),
+			Size = UDim2.new(1, 0, 0, 38),
+			Position = UDim2.fromOffset(0, (index - 1) * 44),
 			BackgroundColor3 = C.panel,
 			BorderSizePixel = 0,
 		}, toolsList)
-		corner(row, 6)
-		stroke(row, C.line)
+		corner(row, 8)
 
 		make("TextLabel", {
-			Size = UDim2.new(1, -140, 1, 0),
-			Position = UDim2.fromOffset(10, 0),
+			Size = UDim2.new(1, -150, 1, 0),
+			Position = UDim2.fromOffset(12, 0),
 			BackgroundTransparency = 1,
 			Text = name,
 			Font = Enum.Font.Code,
@@ -929,8 +949,8 @@ local function refreshFiles()
 			TextTruncate = Enum.TextTruncate.AtEnd,
 		}, row)
 
-		local open = smallButton(row, 0, "Open", nil, 58)
-		open.Position = UDim2.new(1, -132, 0, 2)
+		local open = smallButton(row, 0, "Open", C.raised, 60)
+		open.Position = UDim2.new(1, -140, 0, 5)
 		open.MouseButton1Click:Connect(function()
 			local rok, src = fsCall(FS.readfile, path)
 			if rok and type(src) == "string" then
@@ -941,8 +961,8 @@ local function refreshFiles()
 			end
 		end)
 
-		local del = smallButton(row, 0, "Del", C.bad, 58)
-		del.Position = UDim2.new(1, -68, 0, 2)
+		local del = smallButton(row, 0, "Delete", C.bad, 60)
+		del.Position = UDim2.new(1, -74, 0, 5)
 		del.MouseButton1Click:Connect(function()
 			fsCall(FS.delfile, path)
 			task.defer(refreshFiles)
@@ -951,22 +971,22 @@ local function refreshFiles()
 end
 
 local toolBar = make("Frame", {
-	Size = UDim2.new(1, -20, 0, 30),
-	Position = UDim2.new(0, 10, 1, -38),
+	Size = UDim2.new(1, -28, 0, 28),
+	Position = UDim2.new(0, 14, 1, -42),
 	BackgroundTransparency = 1,
 }, toolsPage)
 
-local refreshBtn = smallButton(toolBar, 0, "Refresh", nil, 74)
+local refreshBtn = smallButton(toolBar, 0, "Refresh", C.raised, 76)
 refreshBtn.MouseButton1Click:Connect(refreshFiles)
 
-local copyBtn = smallButton(toolBar, 80, "Copy JobId", nil, 88)
+local copyBtn = smallButton(toolBar, 82, "Copy JobId", C.raised, 90)
 copyBtn.MouseButton1Click:Connect(function()
 	if not FS.setclipboard then notify("No clipboard api", false) return end
 	local ok = fsCall(FS.setclipboard, tostring(game.JobId))
 	notify(ok and "JobId copied" or "Copy failed", ok)
 end)
 
-local rejoinBtn = smallButton(toolBar, 174, "Rejoin", C.accent, 74)
+local rejoinBtn = smallButton(toolBar, 178, "Rejoin", C.accent, 76)
 rejoinBtn.MouseButton1Click:Connect(function()
 	local ok = pcall(function()
 		game:GetService("TeleportService"):Teleport(game.PlaceId, LP)
@@ -982,8 +1002,8 @@ task.defer(refreshFiles)
 local settingsPage = addPage("Settings", "Settings", "⚙")
 
 local keyBtn = make("TextButton", {
-	Size = UDim2.new(1, -20, 0, 34),
-	Position = UDim2.fromOffset(10, 8),
+	Size = UDim2.new(1, -28, 0, 32),
+	Position = UDim2.fromOffset(14, 12),
 	BackgroundColor3 = C.panel,
 	Text = "Toggle key:  " .. CFG.Keybind.Name,
 	Font = Enum.Font.Gotham,
@@ -992,8 +1012,7 @@ local keyBtn = make("TextButton", {
 	AutoButtonColor = false,
 	BorderSizePixel = 0,
 }, settingsPage)
-corner(keyBtn, 6)
-stroke(keyBtn, C.line)
+corner(keyBtn, 7)
 
 local listening = false
 keyBtn.MouseButton1Click:Connect(function()
@@ -1010,40 +1029,49 @@ track(UIS.InputBegan:Connect(function(input)
 end))
 
 local accents = {
-	{ "Violet", Color3.fromRGB(152, 112, 255) },
-	{ "Cyan", Color3.fromRGB(96, 210, 224) },
-	{ "Lime", Color3.fromRGB(150, 220, 118) },
-	{ "Rose", Color3.fromRGB(238, 122, 158) },
+	{ "Blue", Color3.fromRGB(10, 132, 255) },
+	{ "Graphite", Color3.fromRGB(142, 142, 147) },
+	{ "Purple", Color3.fromRGB(191, 90, 242) },
+	{ "Pink", Color3.fromRGB(255, 55, 95) },
+	{ "Green", Color3.fromRGB(48, 209, 88) },
 }
 
 for index, entry in ipairs(accents) do
 	local swatch = make("TextButton", {
 		Size = UDim2.fromOffset(74, 28),
-		Position = UDim2.fromOffset(10 + (index - 1) * 80, 52),
+		Position = UDim2.fromOffset(14 + (index - 1) * 80, 54),
 		BackgroundColor3 = entry[2],
 		Text = entry[1],
-		Font = Enum.Font.GothamBold,
+		Font = Enum.Font.GothamMedium,
 		TextSize = 10,
-		TextColor3 = Color3.new(0, 0, 0),
+		TextColor3 = Color3.fromRGB(20, 20, 20),
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
 	}, settingsPage)
-	corner(swatch, 6)
+	corner(swatch, 7)
 	swatch.MouseButton1Click:Connect(function()
 		C.accent = entry[2]
 		runBtn.BackgroundColor3 = entry[2]
 		urlRun.BackgroundColor3 = entry[2]
 		rejoinBtn.BackgroundColor3 = entry[2]
-		for _, frame in ipairs(strokes) do
-			local s = frame:FindFirstChildOfClass("UIStroke")
-			if s then s.Color = entry[2] end
-		end
+		showPage(activePage)
 		notify("Accent applied", true)
 	end)
 end
 
-local unloadBtn = smallButton(settingsPage, 10, "Unload", C.bad, 90)
-unloadBtn.Position = UDim2.fromOffset(10, 90)
+make("TextLabel", {
+	Size = UDim2.new(1, -28, 0, 14),
+	Position = UDim2.fromOffset(14, 92),
+	BackgroundTransparency = 1,
+	Text = "Roux Kit " .. CFG.Version .. "  ·  macOS build  ·  Barack Obama, 44th President",
+	Font = Enum.Font.Gotham,
+	TextSize = 10,
+	TextColor3 = C.dim,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, settingsPage)
+
+local unloadBtn = smallButton(settingsPage, 14, "Unload", C.bad, 90)
+unloadBtn.Position = UDim2.fromOffset(14, 112)
 
 --=========================================================
 --  BEHAVIOUR
@@ -1055,9 +1083,9 @@ end
 unloadBtn.MouseButton1Click:Connect(unload)
 
 local hidden = false
-local function toggle()
-	hidden = not hidden
-	win.Visible = not hidden
+local function hideWindow()
+	hidden = true
+	win.Visible = false
 end
 
 track(UIS.InputBegan:Connect(function(input, processed)
@@ -1068,41 +1096,32 @@ track(UIS.InputBegan:Connect(function(input, processed)
 		end
 		return
 	end
-	if input.KeyCode == CFG.Keybind then toggle() end
+	if input.KeyCode == CFG.Keybind then
+		hidden = not hidden
+		win.Visible = not hidden
+	end
 end))
 
-local closeBtn = make("TextButton", {
-	Size = UDim2.fromOffset(26, 26),
-	Position = UDim2.new(1, -34, 0, 10),
-	BackgroundColor3 = C.raised,
-	Text = "✕",
-	Font = Enum.Font.GothamBold,
-	TextSize = 13,
-	TextColor3 = C.bad,
-	AutoButtonColor = false,
-	BorderSizePixel = 0,
-	ZIndex = 5,
-}, bar)
-corner(closeBtn, 6)
-
-local minBtn = make("TextButton", {
-	Size = UDim2.fromOffset(26, 26),
-	Position = UDim2.new(1, -64, 0, 10),
-	BackgroundColor3 = C.raised,
-	Text = "—",
-	Font = Enum.Font.GothamBold,
-	TextSize = 13,
-	TextColor3 = C.dim,
-	AutoButtonColor = false,
-	BorderSizePixel = 0,
-	ZIndex = 5,
-}, bar)
-corner(minBtn, 6)
-
-closeBtn.MouseButton1Click:Connect(unload)
-minBtn.MouseButton1Click:Connect(function()
-	win.Visible = false
+-- traffic light wiring
+lights[1].MouseButton1Click:Connect(unload)
+lights[2].MouseButton1Click:Connect(function()
+	hideWindow()
 	notify("Hidden — " .. CFG.Keybind.Name .. " to restore", true)
+end)
+
+local zoomed = false
+local savedSize = UDim2.fromOffset(700, 500)
+lights[3].MouseButton1Click:Connect(function()
+	zoomed = not zoomed
+	if zoomed then
+		savedSize = win.Size
+		local view = gui.AbsoluteSize
+		win.Size = UDim2.fromOffset(math.floor(view.X * 0.92), math.floor(view.Y * 0.9))
+		win.Position = UDim2.new(0.5, -math.floor(view.X * 0.46), 0.5, -math.floor(view.Y * 0.45))
+	else
+		win.Size = savedSize
+		win.Position = UDim2.new(0.5, -math.floor(savedSize.X.Offset / 2), 0.5, -math.floor(savedSize.Y.Offset / 2))
+	end
 end)
 
 -- drag
@@ -1122,15 +1141,13 @@ track(UIS.InputEnded:Connect(function(i)
 	if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
 end))
 
--- resize grip
+-- resize
 local grip = make("Frame", {
-	Size = UDim2.fromOffset(14, 14),
-	Position = UDim2.new(1, -14, 1, -14),
-	BackgroundColor3 = C.line,
-	BorderSizePixel = 0,
+	Size = UDim2.fromOffset(16, 16),
+	Position = UDim2.new(1, -16, 1, -16),
+	BackgroundTransparency = 1,
 	ZIndex = 10,
 }, win)
-corner(grip, 3)
 
 local resizing, resizeStart, sizeStart
 track(grip.InputBegan:Connect(function(i)
@@ -1141,10 +1158,7 @@ end))
 track(UIS.InputChanged:Connect(function(i)
 	if resizing and i.UserInputType == Enum.UserInputType.MouseMovement then
 		local d = i.Position - resizeStart
-		win.Size = UDim2.fromOffset(
-			math.max(560, sizeStart.X + d.X),
-			math.max(380, sizeStart.Y + d.Y)
-		)
+		win.Size = UDim2.fromOffset(math.max(600, sizeStart.X + d.X), math.max(420, sizeStart.Y + d.Y))
 	end
 end))
 track(UIS.InputEnded:Connect(function(i)
@@ -1152,14 +1166,14 @@ track(UIS.InputEnded:Connect(function(i)
 end))
 
 -- intro
-win.Size = UDim2.fromOffset(660, 430)
-Tween:Create(win, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-	Size = UDim2.fromOffset(660, 480),
+win.Size = UDim2.fromOffset(700, 440)
+Tween:Create(win, TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+	Size = UDim2.fromOffset(700, 500),
 }):Play()
 
 showPage("Editor")
 task.spawn(applyPortrait)
-log("info", "Roux Kit " .. CFG.Version .. " ready")
+log("info", "Roux Kit " .. CFG.Version .. " (macOS) ready")
 notify("Roux Kit loaded", true)
 
 getgenv().RouxKit = { unload = unload, execute = execute, log = log }
