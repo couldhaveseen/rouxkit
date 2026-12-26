@@ -1725,6 +1725,12 @@ struct RouxKitApp: App {
         if CommandLine.arguments.contains("--install") {
             let result = RouxKitInstaller.install()
             print(result.log)
+            let installedApp = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Applications/RouxKit.app", isDirectory: true)
+            if FileManager.default.fileExists(atPath: installedApp.path),
+               !NSWorkspace.shared.open(installedApp) {
+                print("RouxKit was installed but could not be opened automatically at \(installedApp.path).")
+            }
             exit(result.failures == 0 ? 0 : 1)
         }
         if CommandLine.arguments.contains("--uninstall") {
