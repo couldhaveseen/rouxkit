@@ -1241,6 +1241,7 @@ enum SelfTest {
 
         let store = ClientStore(startPolling: false, includesVersionTargets: false, persistsFlags: false)
         store.installPath = root.path
+        store.flags = ClientFlags()
         check("target path resolves", store.primaryTarget?.path == target.path)
 
         let original = Data("{\"custom\":\"keep\"}".utf8)
@@ -1273,6 +1274,7 @@ enum SelfTest {
         let createdTarget = createdRoot.appendingPathComponent("Contents/MacOS/ClientSettings/ClientAppSettings.json")
         let createdStore = ClientStore(startPolling: false, includesVersionTargets: false, persistsFlags: false)
         createdStore.installPath = createdRoot.path
+        createdStore.flags = ClientFlags()
         createdStore.apply()
         check("created flag file has a cleanup marker",
               fm.fileExists(atPath: createdTarget.appendingPathExtension("bak").path))
@@ -1349,6 +1351,7 @@ enum SelfTest {
 
     private static func eventPipeline() {
         let engine = MacroEngine(registersHotkeys: false, persistsSettings: false, persistsMacros: false)
+        engine.macros = []
         engine.isRecording = true
         let source = CGEventSource(stateID: .hidSystemState)
         if let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: true) {
@@ -1377,15 +1380,18 @@ enum SelfTest {
     }
 
     private static func uninstallerPaths() {
-        let home = URL(fileURLWithPath: "/tmp/rouxkit-uninstall-test", isDirectory: true)
-        let bundle = URL(fileURLWithPath: "/Applications/RouxKit.app", isDirectory: true)
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RouxKitUninstallTest-\(UUID().uuidString)", isDirectory: true)
+        let bundle = home.appendingPathComponent("Build/RouxKit.app", isDirectory: true)
+        let userBundle = home.appendingPathComponent("Applications", isDirectory: true)
+            .appendingPathComponent("RouxKit.app", isDirectory: true)
         let paths = RouxKitUninstaller.locations(bundleURL: bundle, homeDirectory: home) ?? []
         check("uninstaller includes current and installed app bundles",
-              paths.contains(bundle) &&
-              paths.contains(home.appendingPathComponent("Applications/RouxKit.app")) &&
-              paths.contains(URL(fileURLWithPath: "/Applications/RouxKit.app")))
+              paths.contains(bundle) && paths.contains(userBundle))
+        let library = home.appendingPathComponent("Library", isDirectory: true)
         check("uninstaller includes RouxKit support data",
-              paths.contains(home.appendingPathComponent("Library/Application Support/RouxKit")))
+              paths.contains(library.appendingPathComponent("Application Support", isDirectory: true)
+                  .appendingPathComponent("RouxKit", isDirectory: true)))
         check("uninstaller refuses unrelated apps",
               RouxKitUninstaller.locations(
                 bundleURL: URL(fileURLWithPath: "/Applications/Other.app"),
@@ -1411,8 +1417,10 @@ enum SelfTest {
                 applicationsDirectory: systemApplications,
                 fileManager: fm
             )
-            let installedVersion = Bundle(url: destination)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            check("install replaces an older user install", result.failures == 0 && installedVersion == "1.2.0")
+            let installedVersion = appVersion(at: destination)
+            check("install replaces an older user install",
+                  result.failures == 0 && installedVersion == "1.2.0",
+                  "failures \(result.failures); version \(installedVersion ?? "missing"); \(result.log)")
             check("install permanently removes an older system install",
                   !fm.fileExists(atPath: oldSystemInstall.path))
 
@@ -1449,6 +1457,19 @@ enum SelfTest {
         )
         try plist.write(to: contents.appendingPathComponent("Info.plist"))
         try Data().write(to: executableDir.appendingPathComponent("RouxKit"))
+    }
+
+    private static func appVersion(at url: URL) -> String? {
+        let info = url.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: info) else { return nil }
+        let value: Any
+        do {
+            value = try PropertyListSerialization.propertyList(from: data, format: nil)
+        } catch {
+            return nil
+        }
+        guard let plist = value as? [String: Any] else { return nil }
+        return plist["CFBundleShortVersionString"] as? String
     }
 
     private static func accessibility() {
